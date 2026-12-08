@@ -162,7 +162,7 @@ uv run scripter.py --duration 02:00 --transcript files/first-2min.words.json --f
 
 ## 쉼·추임새·웃음 자르기
 
-`--tighten`은 만든 영상에서 긴 쉼, 단독 추임새, 웃음 구간을 빼서 업로드본을 더 짧게 만듭니다. 기본은 **꺼져 있습니다.** 워커도 같습니다. `.env`의 `SCRIPTER_TIGHTEN=1` 또는 `scripter.py --worker --tighten`으로 켭니다. 켠 뒤 워커를 다시 띄우세요.
+영상에서 긴 쉼, 단독 추임새, 웃음 구간을 빼서 업로드본을 더 짧게 만듭니다. CLI와 워커 모두 **기본으로 켜져 있습니다.** 원본 길이 그대로 만들려면 `--no-tighten` 또는 `.env`의 `SCRIPTER_TIGHTEN=0`입니다. `--tighten`을 적어도 동작은 같습니다. 워커 설정을 바꾼 뒤에는 프로세스를 다시 띄우세요.
 
 자르는 것은 세 가지입니다.
 
@@ -181,16 +181,18 @@ uv run scripter.py --duration 02:00 --transcript files/first-2min.words.json --f
 로그에는 `타이트닝: 12곳, 40.5초 제거 (video.tighten.json)`처럼 개수와 초만 남깁니다. 미리보기는 `타이트닝 미리보기:`로 시작합니다. 전사문 본문은 로그에 찍지 않습니다.
 
 ```sh
+# 기본: 잘라서 영상까지
+uv run scripter.py -i files/20261007.m4a --youtube
+# 자르지 않음
+uv run scripter.py -i files/20261007.m4a --no-tighten --youtube
 # 목록만 확인
 uv run scripter.py -i files/20261007.m4a --no-video --tighten-dry-run
-# 적용해서 영상까지
-uv run scripter.py -i files/20261007.m4a --tighten --youtube
-# 고친 .txt로 이어서, 같은 기준으로
-uv run scripter.py -i files/20261007.m4a --resume --tighten --youtube
+# 고친 .txt로 이어서 (기본으로 같은 기준)
+uv run scripter.py -i files/20261007.m4a --resume --youtube
 # 그/뭐/이제/근데도, 떨어져 있을 때만
-uv run scripter.py -i files/20261007.m4a --tighten --tighten-ambiguous
+uv run scripter.py -i files/20261007.m4a --tighten-ambiguous
 # 쉼 기준만 더 타이트하게 (1초보다 긴 쉼을 0.25초로)
-uv run scripter.py -i files/20261007.m4a --tighten --tighten-min-pause 1 --tighten-keep-gap 0.25
+uv run scripter.py -i files/20261007.m4a --tighten-min-pause 1 --tighten-keep-gap 0.25
 ```
 
 유튜브 공식 권장 형식: https://support.google.com/youtube/answer/1722171
@@ -328,7 +330,7 @@ yt-dlp가 없으면 `brew install yt-dlp`. `--via-ssh`를 쓸 때만 이쪽에 f
 
 mark-vector는 맥을 호출하지 않습니다. 이 맥이 `https://markvector.fly.dev`의 큐를 가져갑니다(다른 주소는 `WORKER_BASE_URL`). 인증은 `WORKER_TOKEN`입니다.
 
-워커는 작업을 하나 빌려(`lease`, 기본 1시간) 음성을 받고, 용어집과 `--correct`, 영상, `--youtube` 자료(제목·설명·챕터·썸네일)를 만든 뒤 비공개로 올립니다. 긴 쉼·추임새·웃음을 빼려면 `.env`에 `SCRIPTER_TIGHTEN=1`을 넣거나 `--tighten`을 붙입니다. 기준은 위 "쉼·추임새·웃음 자르기"와 같고, 워커 로그에는 `타이트닝: N곳, T초 제거` 한 줄만 남습니다. 카테고리와 태그는 그때의 제목·설명·교정된 전사문으로 채웁니다. 끝난 뒤 영상 id, 주소, 교정된 전사문(`.txt`)을 큐에 보고합니다. 오래 걸리는 렌더 중에는 약 2분마다 진행을 보내 임대를 갱신합니다. Apple Silicon에서는 평소와 같이 mlx `large-v3`를 씁니다.
+워커는 작업을 하나 빌려(`lease`, 기본 1시간) 음성을 받고, 용어집과 `--correct`, 영상, `--youtube` 자료(제목·설명·챕터·썸네일)를 만든 뒤 비공개로 올립니다. 긴 쉼·추임새·웃음은 기본으로 뺍니다. 빼지 않으려면 `.env`에 `SCRIPTER_TIGHTEN=0`을 넣거나 `--no-tighten`을 붙입니다. 기준은 위 "쉼·추임새·웃음 자르기"와 같고, 워커 로그에는 `타이트닝: N곳, T초 제거` 한 줄만 남습니다. 카테고리와 태그는 그때의 제목·설명·교정된 전사문으로 채웁니다. 끝난 뒤 영상 id, 주소, 교정된 전사문(`.txt`)을 큐에 보고합니다. 오래 걸리는 렌더 중에는 약 2분마다 진행을 보내 임대를 갱신합니다. Apple Silicon에서는 평소와 같이 mlx `large-v3`를 씁니다.
 
 대기 중에는 잠자기 방지(caffeinate)를 켜지 않습니다. 작업을 처리하는 동안에만 `caffeinate -i`로 유휴 잠자기를 막습니다. 뚜껑을 닫으면 맥은 그래도 잠듭니다. 잠든 동안에는 큐를 보지 않고, 작업 중이었다면 임대가 끝나 작업이 큐로 돌아갑니다. 깨어난 뒤 같은 작업을 다시 받으면, 이미 올린 영상은 다시 올리지 않고 완료 보고만 재시도합니다. 이 기록은 이 맥의 `files/worker/<작업 id>/state.json`과 `video.youtube-upload.json`에 있습니다. 완료되기 전에 지우면 같은 영상이 한 번 더 올라갈 수 있습니다.
 

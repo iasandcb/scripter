@@ -155,23 +155,27 @@ class PipelineCommandTests(unittest.TestCase):
             correct_threshold=0.1, correct_force=False, model=None, glossary=None,
             spoken_math=None, spoken_math_url='', width=1920, height=1080, fps=30,
             font=Path('/System/Library/Fonts/AppleSDGothicNeo.ttc'), font_size=80,
-            margin=120, lines=7)
+            margin=120, lines=7, tighten=True, no_tighten=False, tighten_dry_run=False,
+            tighten_ambiguous=False, tighten_min_pause=1.5, tighten_keep_gap=0.4,
+            tighten_fade=0.015, tighten_isolation=0.45, tighten_extra=None)
         command = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
         self.assertIn('--correct', command)
         self.assertIn('--youtube', command)
         self.assertIn('--allow-missing-thumbnail', command)
         self.assertIn('--engine', command)
+        self.assertIn('--tighten', command)
+        self.assertNotIn('--no-tighten', command)
         self.assertNotIn('--glossary', command)
         options.glossary = ''
         self.assertIn('--glossary', pipeline_command(Path('in.m4a'), Path('out.mp4'), options))
-        self.assertNotIn('--tighten', command)
+        options.tighten = False
+        options.no_tighten = True
+        opted_out = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
+        self.assertIn('--no-tighten', opted_out)
+        self.assertNotIn('--tighten', opted_out)
         options.tighten = True
-        options.tighten_dry_run = False
+        options.no_tighten = False
         options.tighten_ambiguous = True
-        options.tighten_min_pause = 1.5
-        options.tighten_keep_gap = 0.4
-        options.tighten_fade = 0.015
-        options.tighten_isolation = 0.45
         options.tighten_extra = '아,자'
         tightened = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
         self.assertIn('--tighten', tightened)
@@ -429,6 +433,15 @@ class CliTests(unittest.TestCase):
             main(['--worker', '--once'])
         serve.assert_called_once()
         self.assertTrue(serve.call_args.args[0].once)
+        self.assertTrue(serve.call_args.args[0].tighten)
+        with patch('worker.serve') as serve, \
+             patch.dict(os.environ, {'WORKER_TOKEN': 'token', 'OPENAI_API_KEY': 'key', 'SCRIPTER_TIGHTEN': '0'}):
+            main(['--worker', '--once'])
+        self.assertFalse(serve.call_args.args[0].tighten)
+        with patch('worker.serve') as serve, \
+             patch.dict(os.environ, {'WORKER_TOKEN': 'token', 'OPENAI_API_KEY': 'key', 'SCRIPTER_TIGHTEN': '1'}):
+            main(['--worker', '--once', '--no-tighten'])
+        self.assertFalse(serve.call_args.args[0].tighten)
 
     def test_category_and_tags_are_upload_overrides(self):
         with patch('sys.stderr'), self.assertRaises(SystemExit):
@@ -458,7 +471,7 @@ class CliTests(unittest.TestCase):
             transcript = output.with_suffix('.words.json')
             transcript.write_text(json.dumps(words), encoding='utf-8')
             argv = ['-i', str(audio), '-o', str(output), '--transcript', str(transcript), '--youtube',
-                    '--allow-missing-thumbnail']
+                    '--allow-missing-thumbnail', '--no-tighten']
             with patch.dict(os.environ, {'OPENAI_API_KEY': 'test'}), \
                  patch('scripter.shutil.which', return_value='tool'), \
                  patch('scripter.fetch_spoken_math', return_value=None), \
@@ -474,7 +487,8 @@ class CliTests(unittest.TestCase):
                  patch('scripter.probe', return_value=10), patch('scripter.mlx_available', return_value=False), \
                  patch('scripter.render'), patch('scripter.generate_youtube', side_effect=boom), \
                  self.assertRaises(RuntimeError):
-                main(['-i', str(audio), '-o', str(output), '--transcript', str(transcript), '--youtube'])
+                main(['-i', str(audio), '-o', str(output), '--transcript', str(transcript), '--youtube',
+                      '--no-tighten'])
 
 
 if __name__ == '__main__':
