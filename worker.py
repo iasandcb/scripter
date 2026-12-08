@@ -121,6 +121,8 @@ def heartbeat_interval(progress_seconds, lease_seconds):
 
 def interpret_progress(line, message, percent):
     """Map a pipeline log line onto a lease progress report."""
+    if line.startswith('내용 밀도'):
+        return '내용 밀도 리포트 작성 중', max(percent, 86)
     if '교정' in line:
         return '전사문 교정 중', max(percent, 38)
     if '유튜브' in line or '썸네일' in line or '챕터' in line:
@@ -373,6 +375,9 @@ def pipeline_command(audio, output, options):
         command += ['--glossary', options.glossary]
     if options.spoken_math is not None:
         command += ['--spoken-math', str(options.spoken_math)]
+    if getattr(options, 'density', False):
+        command.append('--density')
+        command += ['--density-model', getattr(options, 'density_model', None) or options.youtube_model]
     return command
 
 
@@ -510,12 +515,14 @@ def iter_states(root):
             yield path, data
 
 
-def retry_pending(client, root, sleep, attempts, log):
+def retry_pending(client, root, sleep, attempts, log, deliver=None):
     for path, state in iter_states(root):
         if state.get('phase') != 'uploaded' or not state.get('youtube_video_id') or not state.get('claim_token'):
             continue
         job = {'id': state.get('job_id') or path.parent.name, 'claim_token': state['claim_token']}
         log(f'완료 보고를 다시 시도합니다: {job["id"]} {state["youtube_video_id"]}')
+        if state.get('output'):
+            _deliver_density(state['output'], state, deliver, log)
         try:
             acknowledge(client, job, state, path, sleep, attempts, log)
         except LeaseLost as error:
@@ -526,7 +533,21 @@ def retry_pending(client, root, sleep, attempts, log):
             log(str(error))
 
 
-def process_job(client, job, root, options, pipeline, upload, log, sleep, progress_interval, complete_attempts):
+def _deliver_density(output, state, deliver, log):
+    """Mail the density report. A failure here must not fail the upload."""
+    if deliver is None or not state.get('youtube_video_id'):
+        return
+    try:
+        deliver(Path(output), {
+            'youtube_video_id': state.get('youtube_video_id'),
+            'youtube_url': state.get('youtube_url'),
+        })
+    except Exception as error:
+        log(f'내용 밀도 메일을 보내지 못했습니다. 업로드는 유지합니다: {error}')
+
+
+def process_job(client, job, root, options, pipeline, upload, log, sleep, progress_interval, complete_attempts,
+                deliver=None):
     if not job.get('id') or not job.get('claim_token'):
         raise WorkerError('작업에 id 또는 claim_token이 없습니다.')
     folder = Path(root) / safe_component(job['id'])
@@ -548,12 +569,14 @@ def process_job(client, job, root, options, pipeline, upload, log, sleep, progre
     state['audio'] = str(audio)
     state['output'] = str(output)
     if state.get('phase') == 'completed' and state.get('youtube_video_id'):
+        _deliver_density(output, state, deliver, log)
         acknowledge(client, job, state, path, sleep, complete_attempts, log)
         return state
     if state.get('youtube_video_id'):
         log(f'이미 업로드된 영상입니다 ({state["youtube_video_id"]}). 완료만 다시 보고합니다.')
         state['phase'] = 'uploaded'
         save_state(path, state)
+        _deliver_density(output, state, deliver, log)
         acknowledge(client, job, state, path, sleep, complete_attempts, log)
         return state
     if not audio.is_file() or audio.stat().st_size <= 0:
@@ -600,6 +623,7 @@ def process_job(client, job, root, options, pipeline, upload, log, sleep, progre
     save_state(path, state)
     if result.get('thumbnail') is False:
         log('썸네일은 올리지 못했습니다. 영상은 비공개로 올라가 있어 작업을 완료로 보고합니다.')
+    _deliver_density(output, state, deliver, log)
     acknowledge(client, job, state, path, sleep, complete_attempts, log)
     return state
 
@@ -611,14 +635,14 @@ def _finish_outcome(outcome, once):
 
 def run_loop(client, root, options, poll_seconds, progress_interval, once=False, pipeline=None,
              upload=None, sleep=time.sleep, log=log, credentials_ready=lambda: True, stop=None,
-             complete_attempts=5):
+             complete_attempts=5, deliver=None):
     """Poll until stopped. `once` handles at most one job."""
     pipeline = pipeline or default_pipeline
     upload = upload or (lambda output, on_progress=None: (_ for _ in ()).throw(
         RuntimeError('upload가 연결되지 않았습니다.')))
     stop = stop or threading.Event()
     while not stop.is_set():
-        retry_pending(client, root, sleep, complete_attempts, log)
+        retry_pending(client, root, sleep, complete_attempts, log, deliver=deliver)
         if stop.is_set():
             return
         if not credentials_ready():
@@ -653,7 +677,7 @@ def run_loop(client, root, options, poll_seconds, progress_interval, once=False,
         try:
             with keep_awake():
                 process_job(client, job, root, options, pipeline, upload, log, sleep,
-                            progress_interval, complete_attempts)
+                            progress_interval, complete_attempts, deliver=deliver)
         except LeaseLost as error:
             outcome = 'lease'
             log(f'임대가 끝나 이 작업은 큐로 돌아갑니다. 올려 둔 영상은 다시 올리지 않습니다: {error}')
@@ -758,13 +782,35 @@ def serve(args, install_signals=True):
             interactive=False, category=getattr(args, 'category', None),
             tags=getattr(args, 'tags', None), on_progress=on_progress)
 
+    from density import resolve_density, resolve_recipient
+
+    try:
+        args.density = resolve_density(
+            bool(getattr(args, 'density', False)), bool(getattr(args, 'no_density', False)),
+            os.environ.get('DENSITY_REPORT', ''))
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+
+    def deliver(output, result):
+        from density import deliver_saved_report
+        recipient = resolve_recipient(getattr(args, 'density_to', None))
+        if recipient is None:
+            log('받는 주소 형식이 잘못되어 밀도 리포트를 보내지 않습니다.')
+            return
+        deliver_saved_report(
+            output, youtube_video_id=result.get('youtube_video_id'),
+            youtube_url=result.get('youtube_url'), recipient=recipient or '',
+            client_secret=args.client_secret, token_file=token_file, log=log)
+
     client = WorkerClient(token, url, identifier, lease)
     stop = threading.Event()
     if install_signals:
         install_stop_signals(stop)
     log(f'워커 시작: {identifier} {url} 대기 {poll:.0f}초, 임대 {lease}초, 진행 보고 {interval:.0f}초')
+    if args.density:
+        log('내용 밀도 리포트를 만들고, 비공개 업로드 뒤에 메일로 보냅니다.')
     run_loop(client, root, args, poll, interval, once=args.once, upload=upload, credentials_ready=ready,
-             stop=stop, log=log)
+             stop=stop, log=log, deliver=deliver if args.density else None)
 
 
 def xml_escape(text):
@@ -852,6 +898,7 @@ def validate_worker_args(args, parser):
         ('--upload', args.upload), ('--youtube-auth', args.youtube_auth),
         ('--no-video', args.no_video), ('--resume', args.resume),
         ('--thumbnail', args.thumbnail), ('--chapters', args.chapters),
+        ('--density-only', args.density_only), ('--density-send', args.density_send),
         ('--transcript', args.transcript is not None),
     ):
         if active:

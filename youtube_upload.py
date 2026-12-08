@@ -8,6 +8,11 @@ categoryId and tags are filled from the title, description, and corrected
 transcript. A value passed in, stored in `.youtube.json`, or set with
 YOUTUBE_CATEGORY_ID / YOUTUBE_TAGS overrides that per field. A video id
 already on disk is not uploaded again and its snippet is not changed.
+
+The OAuth consent also asks for gmail.send, used only to mail the
+content-density report. A token saved before that scope was added will not
+send mail until `scripter.py --youtube-auth` is run again. Refresh keeps the
+scopes already stored; it does not add gmail.send by itself.
 """
 import base64
 import hashlib
@@ -23,10 +28,12 @@ from net import atomic_write, error_text, header, request
 from youtube_classify import CATEGORIES, category_id, normalize_tags, resolve_category_and_tags
 
 
-SCOPES = (
+YOUTUBE_SCOPES = (
     'https://www.googleapis.com/auth/youtube.upload',
     'https://www.googleapis.com/auth/youtube.force-ssl',
 )
+GMAIL_SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send'
+SCOPES = YOUTUBE_SCOPES + (GMAIL_SEND_SCOPE,)
 UPLOAD_URL = 'https://www.googleapis.com/upload/youtube/v3/videos'
 THUMBNAIL_URL = 'https://www.googleapis.com/upload/youtube/v3/thumbnails/set'
 AUTH_TIMEOUT = 180
@@ -277,6 +284,22 @@ class Credentials:
             return False
         return bool(data.get('client_id'))
 
+    def _scope_value(self, payload, previous):
+        """Keep the scopes the user actually granted.
+
+        A refresh response often omits `scope`. Filling that gap with the
+        current requested set would pretend an old YouTube-only token could
+        send Gmail. A brand-new consent (no previous token) uses the scopes
+        just requested when Google does not echo them.
+        """
+        if payload.get('scope'):
+            return payload['scope']
+        if previous and previous.get('scope'):
+            return previous['scope']
+        if previous:
+            return ' '.join(YOUTUBE_SCOPES)
+        return ' '.join(SCOPES)
+
     def _store(self, payload, previous=None):
         config = self._config()
         refresh = payload.get('refresh_token') or (previous or {}).get('refresh_token')
@@ -290,7 +313,7 @@ class Credentials:
             'access_token': payload['access_token'],
             'expires_at': expires,
             'token_type': payload.get('token_type') or 'Bearer',
-            'scope': payload.get('scope') or ' '.join(SCOPES),
+            'scope': self._scope_value(payload, previous),
             'client_id': config['client_id'],
         }
         atomic_write(self.token_path, json.dumps(data, indent=2) + '\n')

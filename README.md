@@ -249,7 +249,7 @@ uv run scripter.py --upload -o files/20261007.mp4 --category 28 --tags "수학,�
 
 1. [Google Cloud 콘솔](https://console.cloud.google.com/)에서 프로젝트를 만듭니다.
 2. API 및 서비스 → 라이브러리에서 **YouTube Data API v3**를 사용으로 바꿉니다.
-3. OAuth 동의 화면을 외부(External)로 만듭니다. 앱 이름, 사용자 지원 이메일, 개발자 연락처를 채웁니다. 범위에 `https://www.googleapis.com/auth/youtube.upload`와 `https://www.googleapis.com/auth/youtube.force-ssl`을 넣습니다. 게시 전 테스트 모드에서는 **테스트 사용자**에 채널의 Google 계정을 추가해야 그 계정으로 동의할 수 있습니다.
+3. OAuth 동의 화면을 외부(External)로 만듭니다. 앱 이름, 사용자 지원 이메일, 개발자 연락처를 채웁니다. 범위에 `https://www.googleapis.com/auth/youtube.upload`, `https://www.googleapis.com/auth/youtube.force-ssl`, 그리고 내용 밀도 리포트를 메일로 보낼 때 쓰는 `https://www.googleapis.com/auth/gmail.send`를 넣습니다. API 라이브러리에서 **Gmail API**도 사용으로 바꿉니다. 게시 전 테스트 모드에서는 **테스트 사용자**에 채널의 Google 계정을 추가해야 그 계정으로 동의할 수 있습니다.
 4. 사용자 인증 정보 → OAuth 클라이언트 ID → 애플리케이션 유형 **데스크톱 앱**. JSON을 받아 저장소 루트의 `client_secret.json`으로 둡니다(이름은 `client_secret`으로 시작하고 `.json`으로 끝나면 됩니다). 이 파일은 Git에 올라가지 않습니다.
 5. `.env.example`을 `.env`로 복사하고 `OPENAI_API_KEY`를 넣습니다. 워커를 쓸 때는 mark-vector README의 "YouTube 영상 작업 큐"에서 발급한 토큰을 `WORKER_TOKEN`에 넣습니다. 요청 헤더는 `Authorization: Bearer <토큰>`입니다.
 6. 터미널에서 한 번 동의합니다. 브라우저가 열리고, 갱신 토큰은 `.youtube-token.json`에 저장됩니다(권한 `600`, Git 제외).
@@ -259,9 +259,72 @@ cp .env.example .env
 uv run scripter.py --youtube-auth
 ```
 
-동의 화면이 안 열리면 터미널에 출력된 주소를 브라우저에 붙여 넣으세요. 토큰을 버리거나 범위를 바꾸면 `.youtube-token.json`을 지우고 `--youtube-auth`를 다시 실행합니다. LaunchAgent는 브라우저를 띄우지 않으므로, 워커를 등록하기 **전에** 이 단계를 끝내야 합니다.
+동의 화면이 안 열리면 터미널에 출력된 주소를 브라우저에 붙여 넣으세요. 토큰을 버리거나 범위를 바꾸면 `.youtube-token.json`을 지우고 `--youtube-auth`를 다시 실행합니다. `gmail.send`를 나중에 넣은 경우에도 같습니다. 예전에 받아 둔 갱신 토큰에는 그 범위가 없고, 갱신만으로는 범위가 늘지 않습니다. 동의 화면에 Gmail 보내기가 보인 뒤 한 번 더 `--youtube-auth`를 실행하면 토큰 파일이 새 범위로 덮어써집니다. LaunchAgent는 브라우저를 띄우지 않으므로, 워커를 등록하기 **전에** 이 단계를 끝내야 합니다.
 
 기본 할당량은 하루 10,000 유닛이고 `videos.insert`는 1,600 유닛입니다. 기본 할당량으로는 하루에 영상을 여섯 개 남짓 올릴 수 있습니다.
+
+## 내용 밀도 리포트
+
+공개 전에, 교정된 전사가 주장으로 차 있는지 짧게 봅니다. 영상 길이가 한 시간 안팎이어도 2분 안에 읽을 수 있게, 한국어로 다음을 적습니다.
+
+- 핵심 주장 1~3개
+- 그 주장이 처음 나오는 시각
+- 구간 타임라인. 시각은 `mm:ss`이고, 각 구간은 핵심 / 뒷받침 / 군더더기입니다. 군더더기는 빗나감, 반복, 워밍업, 늘어지는 마무리 중 하나로 이유와 함께 적습니다.
+- 군더더기 비율과, 그 구간을 뺐을 때의 길이
+- 웃음·콧방귀 횟수와 머뭇거림(어, 음, 아, 그러니까, 아무튼처럼 내용이 없는 말) 비율
+- 잘라낼 시각과, 주제를 바로 말하는 첫 문장 후보
+
+주장과 구간은 OpenAI로 고릅니다. 모델은 `--density-model`(기본 `gpt-6-luna`, `--youtube-model`과 같은 기본값)입니다. 전사가 길면 약 9,000자씩 나눠 요청하고, 마지막에 구간 요약만 한 번 더 보내 주장과 제안을 모읍니다. 짧은 전사는 한 번만 부릅니다. 연결이 실패하면 그 요청만 몇 번 다시 하고, 인증 오류(HTTP 401·403)면 다시 하지 않습니다. 그래도 실패하면 웃음·머뭇거림만 적고, 영상 업로드는 그대로 진행합니다. 리포트가 실패해도 작업은 실패하지 않습니다.
+
+결과 파일은 영상 옆에 붙습니다.
+
+- `files/<이름>.density.md`: 읽을 리포트
+- `files/<이름>.density.json`: 같은 내용의 구조
+
+```sh
+# 인식·교정·영상과 함께
+uv run scripter.py -i files/talk.m4a --correct --youtube --density
+
+# 이미 만든 .words.json 과 .txt 로 리포트만 다시
+uv run scripter.py -o files/talk.mp4 --density-only
+
+# 시각이 적힌 자막 텍스트로
+uv run scripter.py -o files/talk.mp4 --density-only --density-captions path/to/captions.txt
+```
+
+`--density-only`는 영상을 다시 만들지 않고 mark-vector에도 접속하지 않습니다. `.words.json`의 시각을 그대로 씁니다. 워커 녹음은 0초부터라 영상 시각과 같습니다. `--start`로 자른 클립은 원본 음성 시각이 남아 있습니다.
+
+### 비공개 업로드 뒤에 메일로 보내기
+
+워커가 영상을 비공개로 올린 뒤, 리포트와 영상 주소를 메일로 보냅니다. 공개·일부 공개 업로드에는 보내지 않습니다. 받는 주소는 `--density-to` 또는 환경 변수 `DENSITY_REPORT_TO`입니다. 주소는 코드에 적지 않습니다.
+
+```dotenv
+DENSITY_REPORT=1
+DENSITY_REPORT_TO=you@example.com
+```
+
+워커는 `DENSITY_REPORT`가 `1`, `true`, `yes`, `on`일 때 리포트를 만들고 메일을 보냅니다. `--density`로 켜고 `--no-density`로 끕니다. `--no-density`가 환경 변수보다 우선합니다. CLI로 직접 만들 때는 `--density`를 붙입니다. 환경 변수만으로는 CLI 한 번 실행이 켜지지 않습니다.
+
+```sh
+uv run scripter.py --worker
+# 또는 한 번만
+uv run scripter.py --worker --once --density
+```
+
+메일은 영상 id와 받는 주소의 쌍으로 한 번만 보냅니다. 기록은 영상 옆 `.density-sent.json`입니다. 워커가 업로드 뒤에 재시작해도 같은 메일을 다시 보내지 않습니다. 토큰에 `gmail.send`가 없거나 전송이 실패하면 그 사실을 로그에 남기고, 업로드와 완료 보고는 계속합니다.
+
+이미 만든 리포트를 다시 보내거나, 리포트를 다시 쓴 뒤 보내려면:
+
+```sh
+uv run scripter.py -o files/talk.mp4 --density-send
+uv run scripter.py -o files/talk.mp4 --density-only --density-send
+uv run scripter.py -o files/talk.mp4 --density-send --density-resend
+uv run scripter.py --upload -o files/talk.mp4 --density-send
+```
+
+`--density-send`만 쓰면 저장된 리포트를 보냅니다. 이미 보낸 영상이면 건너뜁니다. `--density-resend`는 그 기록을 무시하고 한 번 더 보냅니다. `--upload --density`는 리포트 파일이 없을 때만 새로 만들고, 비공개 업로드가 성공한 뒤에 보냅니다. `--density-only`는 항상 다시 만듭니다.
+
+Gmail로 보내려면 위에서 적은 대로 Gmail API와 `gmail.send` 범위가 필요합니다. 유튜브만 동의했던 토큰이면 `uv run scripter.py --youtube-auth`를 한 번 더 실행하세요.
 
 ## 유튜브 오디오를 마크벡터에 넣기
 
@@ -295,7 +358,7 @@ yt-dlp가 없으면 `brew install yt-dlp`. `--via-ssh`를 쓸 때만 이쪽에 f
 
 mark-vector는 맥을 호출하지 않습니다. 이 맥이 `https://markvector.fly.dev`의 큐를 가져갑니다(다른 주소는 `WORKER_BASE_URL`). 인증은 `WORKER_TOKEN`입니다.
 
-워커는 작업을 하나 빌려(`lease`, 기본 1시간) 음성을 받고, 용어집과 `--correct`, 영상, `--youtube` 자료(제목·설명·챕터·썸네일)를 만든 뒤 비공개로 올립니다. 카테고리와 태그는 그때의 제목·설명·교정된 전사문으로 채웁니다. 끝난 뒤 영상 id, 주소, 교정된 전사문(`.txt`)을 큐에 보고합니다. 오래 걸리는 렌더 중에는 약 2분마다 진행을 보내 임대를 갱신합니다. Apple Silicon에서는 평소와 같이 mlx `large-v3`를 씁니다.
+워커는 작업을 하나 빌려(`lease`, 기본 1시간) 음성을 받고, 용어집과 `--correct`, 영상, `--youtube` 자료(제목·설명·챕터·썸네일)를 만든 뒤 비공개로 올립니다. `DENSITY_REPORT=1`(또는 `--density`)이면 교정된 전사로 내용 밀도 리포트를 만들고, 비공개 업로드가 끝난 뒤 `DENSITY_REPORT_TO`로 그 리포트와 영상 주소를 메일로 보냅니다. 리포트나 메일이 실패해도 업로드와 완료 보고는 계속됩니다. 카테고리와 태그는 그때의 제목·설명·교정된 전사문으로 채웁니다. 끝난 뒤 영상 id, 주소, 교정된 전사문(`.txt`)을 큐에 보고합니다. 오래 걸리는 렌더 중에는 약 2분마다 진행을 보내 임대를 갱신합니다. Apple Silicon에서는 평소와 같이 mlx `large-v3`를 씁니다.
 
 대기 중에는 잠자기 방지(caffeinate)를 켜지 않습니다. 작업을 처리하는 동안에만 `caffeinate -i`로 유휴 잠자기를 막습니다. 뚜껑을 닫으면 맥은 그래도 잠듭니다. 잠든 동안에는 큐를 보지 않고, 작업 중이었다면 임대가 끝나 작업이 큐로 돌아갑니다. 깨어난 뒤 같은 작업을 다시 받으면, 이미 올린 영상은 다시 올리지 않고 완료 보고만 재시도합니다. 이 기록은 이 맥의 `files/worker/<작업 id>/state.json`과 `video.youtube-upload.json`에 있습니다. 완료되기 전에 지우면 같은 영상이 한 번 더 올라갈 수 있습니다.
 
@@ -326,6 +389,7 @@ launchctl kickstart -k "gui/$(id -u)/com.scripter.worker"
 - **401 Not authenticated**: `.env`의 `WORKER_TOKEN`이 비었거나 거절되었습니다. 고친 뒤에는 `launchctl kickstart -k`로 프로세스를 다시 띄우세요. 환경 변수로 둔 값이 `.env`보다 우선합니다.
 - **작업을 받지 않고 인증 로그만 나옴**: `--youtube-auth`를 하지 않았거나 `client_secret.json`이 없습니다.
 - **`invalid_grant`**: 갱신 토큰이 취소되었습니다. `.youtube-token.json`을 지우고 `--youtube-auth`를 다시 실행하세요.
+- **밀도 리포트 메일이 안 감**: `DENSITY_REPORT`와 `DENSITY_REPORT_TO`를 확인하세요. 로그에 Gmail 권한이 없다고 하면 Gmail API를 켜고 `--youtube-auth`를 다시 실행합니다. 리포트 파일은 작업 폴더의 `video.density.md`에 남아 있습니다. 권한을 고친 뒤 `uv run scripter.py -o files/worker/<작업 id>/video.mp4 --density-send`로 보낼 수 있습니다.
 - **업로드 HTTP 403, `accessNotConfigured`**: YouTube Data API v3가 그 프로젝트에서 꺼져 있습니다.
 - **업로드 HTTP 403, 할당량 또는 공개 영상**: 비공개가 아니거나 하루 할당량을 넘겼습니다. 워커는 비공개만 올립니다.
 - **썸네일 HTTP 403**: 채널 전화 인증이 없을 때 흔합니다. 영상은 비공개로 올라가 있고 작업은 완료로 보고됩니다. 스튜디오에서 썸네일을 나중에 넣을 수 있습니다.

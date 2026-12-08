@@ -164,11 +164,20 @@ class PipelineCommandTests(unittest.TestCase):
         self.assertNotIn('--glossary', command)
         options.glossary = ''
         self.assertIn('--glossary', pipeline_command(Path('in.m4a'), Path('out.mp4'), options))
+        self.assertNotIn('--density', command)
+        options.density = True
+        options.density_model = 'density-model'
+        dense = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
+        self.assertIn('--density', dense)
+        self.assertIn('density-model', dense)
 
     def test_progress_mapping_and_names(self):
         self.assertEqual(interpret_progress('인식: 0.0 / 10.0초 (50.0%)', '시작', 0), ('음성 인식 중', 20))
         self.assertEqual(interpret_progress('렌더링: 5.0 / 10.0초 (50.0%)', '음성 인식 중', 20)[0], '영상 렌더링 중')
         self.assertEqual(interpret_progress('교정 중...', '음성 인식 중', 20)[0], '전사문 교정 중')
+        self.assertEqual(interpret_progress('내용 밀도 리포트 작성 중...', '제목·설명·썸네일 생성 중', 82)[0],
+                         '내용 밀도 리포트 작성 중')
+        self.assertEqual(interpret_progress('밀도가 높은 구간', '음성 인식 중', 20), ('음성 인식 중', 20))
         self.assertEqual(audio_extension('audio/mpeg; codecs=mp3'), '.mp3')
         self.assertEqual(audio_extension(None, 'attachment; filename="talk.wav"'), '.wav')
         self.assertEqual(safe_component('job/1'), 'job_1')
