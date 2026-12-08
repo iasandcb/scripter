@@ -191,6 +191,13 @@ class PipelineCommandTests(unittest.TestCase):
         self.assertIn('--tighten-extra', tightened)
         self.assertEqual(tightened[tightened.index('--tighten-extra') + 1], '아,자')
         self.assertNotIn('안녕하세요', ' '.join(tightened))
+        self.assertNotIn('--no-highlights', command)
+        self.assertNotIn('--classic-chapters', command)
+        options.no_highlights = True
+        options.classic_chapters = True
+        opted = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
+        self.assertIn('--no-highlights', opted)
+        self.assertIn('--classic-chapters', opted)
 
     def test_progress_mapping_and_names(self):
         self.assertEqual(interpret_progress('인식: 0.0 / 10.0초 (50.0%)', '시작', 0), ('음성 인식 중', 20))
@@ -201,6 +208,8 @@ class PipelineCommandTests(unittest.TestCase):
         self.assertEqual(interpret_progress('밀도가 높은 구간', '음성 인식 중', 20), ('음성 인식 중', 20))
         self.assertEqual(interpret_progress('타이트닝: 3곳, 4.0초 제거 (video.tighten.json)', '전사문 교정 중', 40),
                          ('무음·추임새 정리 중', 44))
+        self.assertEqual(interpret_progress('핵심 문장 고르는 중...', '무음·추임새 정리 중', 44)[0],
+                         '핵심 문장 고르는 중')
         self.assertEqual(audio_extension('audio/mpeg; codecs=mp3'), '.mp3')
         self.assertEqual(audio_extension(None, 'attachment; filename="talk.wav"'), '.wav')
         self.assertEqual(safe_component('job/1'), 'job_1')
@@ -488,7 +497,8 @@ class CliTests(unittest.TestCase):
                  patch('scripter.fetch_spoken_math', return_value=None), \
                  patch('scripter.Path.is_file', lambda path: path.suffix in ('.m4a', '.ttc', '.json') or path.exists()), \
                  patch('scripter.probe', return_value=10), patch('scripter.mlx_available', return_value=False), \
-                 patch('scripter.render'), patch('scripter.generate_youtube', side_effect=boom):
+                 patch('scripter.render'), patch('scripter.resolve_highlights', return_value=[]), \
+                 patch('scripter.generate_youtube', side_effect=boom):
                 main(argv)
             self.assertTrue(output.with_suffix('.youtube.json').is_file())
             with patch.dict(os.environ, {'OPENAI_API_KEY': 'test'}), \
@@ -496,7 +506,8 @@ class CliTests(unittest.TestCase):
                  patch('scripter.fetch_spoken_math', return_value=None), \
                  patch('scripter.Path.is_file', lambda path: path.suffix in ('.m4a', '.ttc', '.json') or path.exists()), \
                  patch('scripter.probe', return_value=10), patch('scripter.mlx_available', return_value=False), \
-                 patch('scripter.render'), patch('scripter.generate_youtube', side_effect=boom), \
+                 patch('scripter.render'), patch('scripter.resolve_highlights', return_value=[]), \
+                 patch('scripter.generate_youtube', side_effect=boom), \
                  self.assertRaises(RuntimeError):
                 main(['-i', str(audio), '-o', str(output), '--transcript', str(transcript), '--youtube',
                       '--no-tighten'])
