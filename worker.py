@@ -121,6 +121,8 @@ def heartbeat_interval(progress_seconds, lease_seconds):
 
 def interpret_progress(line, message, percent):
     """Map a pipeline log line onto a lease progress report."""
+    if '타이트닝' in line:
+        return '무음·추임새 정리 중', max(percent, 44)
     if '교정' in line:
         return '전사문 교정 중', max(percent, 38)
     if '유튜브' in line or '썸네일' in line or '챕터' in line:
@@ -373,6 +375,22 @@ def pipeline_command(audio, output, options):
         command += ['--glossary', options.glossary]
     if options.spoken_math is not None:
         command += ['--spoken-math', str(options.spoken_math)]
+    if getattr(options, 'tighten', False):
+        command.append('--tighten')
+    if getattr(options, 'tighten_dry_run', False):
+        command.append('--tighten-dry-run')
+    if getattr(options, 'tighten', False) or getattr(options, 'tighten_dry_run', False):
+        command += [
+            '--tighten-min-pause', str(options.tighten_min_pause),
+            '--tighten-keep-gap', str(options.tighten_keep_gap),
+            '--tighten-fade', str(options.tighten_fade),
+            '--tighten-isolation', str(options.tighten_isolation),
+        ]
+        if getattr(options, 'tighten_ambiguous', False):
+            command.append('--tighten-ambiguous')
+        extra = getattr(options, 'tighten_extra', None)
+        if extra:
+            command += ['--tighten-extra', extra]
     return command
 
 
