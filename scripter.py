@@ -1157,6 +1157,151 @@ def _metadata_saved(error, output):
     return '제목·설명은 저장되었습니다' in str(error) and output.with_suffix('.youtube.json').is_file()
 
 
+def save_aligned_density(output, text, duration, model, transcript_origin=None):
+    """Write the report. `transcript_origin` 0 means `text` is already clip time.
+
+    None means the transcript uses source-audio time, like `.words.json`, and
+    the shift is `.tighten.json`'s `range_start`.
+    """
+    from density import align_report_timeline, generate_report, save_report
+    report = generate_report(text, model, None, duration=duration)
+    report = align_report_timeline(report, output, transcript_origin=transcript_origin)
+    return save_report(output, report)
+
+
+def write_density_report(args, stream, duration):
+    """Best-effort content-density report. Never stops the video or the upload.
+
+    `stream` is the transcript before tightening. When a tightened video was
+    actually written, suggested times are then moved onto that timeline.
+    """
+    if not getattr(args, 'density', False):
+        return
+    if not os.environ.get('OPENAI_API_KEY', '').strip():
+        print('내용 밀도 리포트를 건너뜁니다. OPENAI_API_KEY가 없습니다.', flush=True)
+        return
+    print('내용 밀도 리포트 작성 중...', flush=True)
+    try:
+        path = save_aligned_density(args.output, timed_text(stream), duration, args.density_model,
+                                    transcript_origin=0.0)
+        print(f'내용 밀도 리포트: {path.resolve()}', flush=True)
+    except Exception as error:
+        print(f'내용 밀도 리포트를 만들지 못했습니다. 계속합니다: {error}', flush=True)
+
+
+def timed_transcript_from_output(output):
+    """Timestamped transcript from `.words.json` and, when present, the corrected `.txt`.
+
+    Times are whatever `.words.json` stored. A worker job starts at 0, so they
+    match the video. A clip made with `--start` keeps the source times.
+    """
+    words_path = output.with_suffix('.words.json')
+    if not words_path.is_file():
+        raise RuntimeError(f'단어 시각이 없습니다: {words_path}')
+    try:
+        words = json.loads(words_path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError) as error:
+        raise RuntimeError(f'단어 시각을 읽을 수 없습니다: {words_path} ({error})') from error
+    if not isinstance(words, list) or not words:
+        raise RuntimeError(f'단어 시각이 비어 있습니다: {words_path}')
+    text_path = output.with_suffix('.txt')
+    text = text_path.read_text(encoding='utf-8') if text_path.is_file() else ''
+    stream = typing_stream(words)
+    if text.strip():
+        stream = edit_stream(stream, text)
+    duration = max(float(word['end']) for word in words)
+    return timed_text(stream), duration
+
+
+def _upload_record(output):
+    path = Path(output).with_suffix('.youtube-upload.json')
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def prepare_density_files(args, output):
+    """Write a report beside `output` if one is not already there. Never raises."""
+    markdown = output.with_suffix('.density.md')
+    if markdown.is_file() and markdown.stat().st_size > 0:
+        return
+    print('내용 밀도 리포트 작성 중...', flush=True)
+    try:
+        if not os.environ.get('OPENAI_API_KEY', '').strip():
+            print('내용 밀도 리포트를 건너뜁니다. OPENAI_API_KEY가 없습니다.', flush=True)
+            return
+        text, duration = timed_transcript_from_output(output)
+        path = save_aligned_density(output, text, duration, args.density_model)
+        print(f'내용 밀도 리포트: {path.resolve()}', flush=True)
+    except Exception as error:
+        print(f'내용 밀도 리포트를 만들지 못했습니다. 업로드는 계속합니다: {error}', flush=True)
+
+
+def send_density_mail(args, output, result, resend=None):
+    """After a private upload. Logs and returns; a mail failure is not an upload failure."""
+    from density import deliver_saved_report, resolve_recipient
+    if getattr(args, 'privacy', 'private') != 'private':
+        print('private이 아닌 업로드에는 밀도 리포트를 보내지 않습니다.', flush=True)
+        return {'status': 'skipped', 'detail': 'privacy'}
+    recipient = resolve_recipient(getattr(args, 'density_to', None))
+    if recipient is None:
+        print('받는 주소 형식이 잘못되어 밀도 리포트를 보내지 않습니다.', flush=True)
+        return {'status': 'failed', 'detail': 'recipient'}
+    return deliver_saved_report(
+        output, youtube_video_id=(result or {}).get('youtube_video_id'),
+        youtube_url=(result or {}).get('youtube_url'), recipient=recipient or '',
+        client_secret=args.client_secret, token_file=args.token_file,
+        resend=args.density_resend if resend is None else resend)
+
+
+def run_density_cli(args, parser):
+    """Regenerate and/or send a report for an existing output. Does not render or upload."""
+    output = args.output
+    if output is None and (args.input or args.audio):
+        output = Path('files') / (Path(args.input or args.audio).stem + '.mp4')
+        args.output = output
+    if output is None:
+        parser.error('-o로 리포트를 붙일 영상 경로를 지정하세요.')
+    if args.density_only:
+        if args.youtube or args.correct or args.upload or args.worker:
+            parser.error('--density-only는 이미 있는 전사로 리포트만 다시 만듭니다.')
+        if not os.environ.get('OPENAI_API_KEY', '').strip():
+            parser.error('--density-only에는 OPENAI_API_KEY 환경 변수가 필요합니다.')
+        try:
+            if args.density_captions is not None:
+                if not args.density_captions.is_file():
+                    parser.error(f'전사 파일이 없습니다: {args.density_captions}')
+                text = args.density_captions.read_text(encoding='utf-8')
+                from density import parse_timed_transcript
+                _cues, duration = parse_timed_transcript(text)
+            else:
+                text, duration = timed_transcript_from_output(output)
+        except RuntimeError as error:
+            parser.error(str(error))
+        print('내용 밀도 리포트 작성 중...', flush=True)
+        path = save_aligned_density(output, text, duration, args.density_model)
+        print(f'내용 밀도 리포트: {path.resolve()}', flush=True)
+    if args.density_send:
+        from density import resolve_recipient
+        recipient = resolve_recipient(args.density_to)
+        if recipient is None:
+            parser.error('--density-to 또는 DENSITY_REPORT_TO 형식이 잘못되었습니다.')
+        if not recipient:
+            parser.error('받는 주소가 없습니다. --density-to 또는 DENSITY_REPORT_TO를 설정하세요.')
+        record = _upload_record(output)
+        video_id, url = record.get('youtube_video_id'), record.get('youtube_url')
+        if not video_id or not url:
+            parser.error(f'유튜브 주소가 없습니다: {output.with_suffix(".youtube-upload.json")}')
+        if record.get('privacy') not in (None, '', 'private'):
+            print('private이 아닌 업로드에는 밀도 리포트를 보내지 않습니다.', flush=True)
+            return
+        outcome = send_density_mail(args, output, {'youtube_video_id': video_id, 'youtube_url': url})
+        if isinstance(outcome, dict) and outcome.get('status') == 'failed':
+            raise SystemExit(1)
+
+
 def run_service(args, parser):
     """YouTube auth, a one-file upload, or the queue worker. No local audio required."""
     if args.youtube_auth:
@@ -1164,8 +1309,12 @@ def run_service(args, parser):
         return
     if args.upload:
         output = worker.resolve_upload_target(args, parser)
-        youtube_upload.upload_command(output, privacy=args.privacy, client_secret=args.client_secret,
-                                      token_file=args.token_file, category=args.category, tags=args.tags)
+        if args.density:
+            prepare_density_files(args, output)
+        result = youtube_upload.upload_command(output, privacy=args.privacy, client_secret=args.client_secret,
+                                              token_file=args.token_file, category=args.category, tags=args.tags)
+        if args.density or args.density_send:
+            send_density_mail(args, output, result)
         return
     worker.serve(args)
 
@@ -1249,6 +1398,22 @@ def main(argv=None):
     parser.add_argument('--tighten-isolation', type=float, default=None,
                         help=f'--tighten-ambiguous에서 앞뒤 말과의 간격이 이 초 미만이면 본말로 봅니다 '
                              f'(기본 {tighten.DEFAULT_ISOLATION}, SCRIPTER_TIGHTEN_ISOLATION)')
+    parser.add_argument('--density', action='store_true',
+                        help='교정된 전사로 내용 밀도 리포트(.density.md, .density.json)를 만듭니다 (OpenAI API). '
+                             '실패해도 영상과 업로드는 계속됩니다. 워커는 환경 변수 DENSITY_REPORT로도 켭니다.')
+    parser.add_argument('--no-density', action='store_true',
+                        help='DENSITY_REPORT가 켜져 있어도 워커에서 밀도 리포트를 만들지 않습니다.')
+    parser.add_argument('--density-send', action='store_true',
+                        help='저장된 밀도 리포트와 비공개 영상 주소를 메일로 보냅니다. '
+                             '같은 영상·같은 주소로는 한 번만 보냅니다. 받는 주소는 --density-to 또는 DENSITY_REPORT_TO.')
+    parser.add_argument('--density-resend', action='store_true',
+                        help='--density-send와 함께: 이미 보낸 영상에도 메일을 한 번 더 보냅니다.')
+    parser.add_argument('--density-to', default=None,
+                        help='밀도 리포트를 받을 메일 주소. 생략하면 환경 변수 DENSITY_REPORT_TO.')
+    parser.add_argument('--density-model', default=TEXT_MODEL,
+                        help=f'내용 밀도 리포트 모델 (기본 {TEXT_MODEL})')
+    parser.add_argument('--density-captions', type=Path, default=None,
+                        help='--density-only에서 .words.json 대신 시각이 적힌 전사 텍스트를 사용')
     parser.add_argument('--engine', choices=('auto', 'mlx', 'faster-whisper', 'modal'), default='auto',
                         help='음성 인식 엔진: mlx(Apple Silicon GPU), faster-whisper(CPU), modal(Modal GPU의 faster-whisper). auto는 가능하면 mlx')
     parser.add_argument('--model', help='tiny/base/small/medium/large-v3/large-v3-turbo '
@@ -1263,6 +1428,8 @@ def main(argv=None):
     stage.add_argument('--thumbnail', action='store_true', help='출력 경로의 .thumbnail-prompt.txt(고쳐도 됨)로 썸네일만 다시 생성 (OpenAI API)')
     stage.add_argument('--chapters', action='store_true', help='출력 경로의 .words.json(시각)과 .txt(내용)로 유튜브 챕터만 다시 만들어 .youtube.txt에 반영 (OpenAI API)')
     stage.add_argument('--resume', action='store_true', help='--no-video로 만든 출력 경로의 .txt(내용, 고쳐도 됨)와 .words.json(시각)으로 이어서 영상(과 --youtube 자료) 생성')
+    stage.add_argument('--density-only', action='store_true',
+                       help='출력 경로의 .words.json(시각)과 .txt(내용)로 내용 밀도 리포트만 다시 만듭니다 (OpenAI API). 영상은 만들지 않음')
     parser.add_argument('--transcript', type=Path, help='기존 단어별 JSON을 사용하여 음성 인식 생략')
     parser.add_argument('--width', type=int, default=1920)
     parser.add_argument('--height', type=int, default=1080)
@@ -1277,6 +1444,14 @@ def main(argv=None):
                         help=f'수식 말 규칙을 받을 주소 (기본 {SPOKEN_MATH_URL}, 받은 규칙은 {SPOKEN_MATH_CACHE}에 저장). '
                         '빈 값이면 받지 않고 저장된 파일만 사용')
     args = parser.parse_args(argv)
+    if args.density and args.no_density:
+        parser.error('--density와 --no-density는 함께 쓸 수 없습니다.')
+    if args.density_resend and not args.density_send:
+        parser.error('--density-resend는 --density-send와 함께 쓰세요.')
+    if args.density_captions is not None and not args.density_only:
+        parser.error('--density-captions는 --density-only와 함께 쓰세요.')
+    if args.thumbnail and args.density:
+        parser.error('--density는 --thumbnail과 함께 쓸 수 없습니다.')
     resolve_tighten_args(args, parser)
     worker.validate_worker_args(args, parser)
     if args.category or args.tags is not None:
@@ -1286,6 +1461,9 @@ def main(argv=None):
             youtube_upload.validate_override(args.category, args.tags)
         except RuntimeError as error:
             parser.error(str(error))
+    if args.density_only or (args.density_send and not args.upload and not args.worker and not args.youtube_auth):
+        run_density_cli(args, parser)
+        return
     if args.youtube_auth or args.upload or args.worker:
         run_service(args, parser)
         return
@@ -1427,12 +1605,16 @@ def main(argv=None):
         stream = edit_stream(stream, text)
     else:
         document.write_text(text, encoding='utf-8')
+    # Density reads the full transcript. Tightening may then shorten `stream`.
+    recording_stream, recording_duration = stream, duration
     stream, duration, tight_ranges = plan_tighten(args, words, stream, duration, end)
     if args.no_video:
+        write_density_report(args, recording_stream, recording_duration)
         print(f'전사문 완료: {transcript.resolve()}, {document.resolve()}')
         return
     if args.chapters:
         generate_chapters(timed_text(stream), duration, args.output, args.youtube_model)
+        write_density_report(args, recording_stream, recording_duration)
         return
     if tight_ranges:
         tight_audio = args.output.with_suffix('.tighten.flac')
@@ -1451,6 +1633,7 @@ def main(argv=None):
             if not (args.allow_missing_thumbnail and _metadata_saved(error, args.output)):
                 raise
             print(f'썸네일을 만들지 못했습니다. 영상과 제목·설명으로 계속합니다: {error}', flush=True)
+    write_density_report(args, recording_stream, recording_duration)
     print(f'완료: {args.output.resolve()}')
 
 

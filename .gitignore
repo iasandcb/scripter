@@ -7,4 +7,5 @@ __pycache__/
 .youtube-token.json
 client_secret*.json
 *.youtube-upload.json
+*.density-sent.json
 node_modules/

@@ -61,6 +61,7 @@ class OAuthTests(unittest.TestCase):
         self.assertIn('code_challenge_method=S256', url)
         self.assertIn('youtube.upload', url)
         self.assertIn('youtube.force-ssl', url)
+        self.assertIn('gmail.send', url)
         self.assertIn('state-1', url)
 
     def test_callback_rejects_a_mismatched_state(self):
@@ -114,6 +115,8 @@ class OAuthTests(unittest.TestCase):
             self.assertEqual(saved['refresh_token'], 'yr')
             self.assertNotIn('client_secret', saved)
             self.assertNotIn('super-secret', token.read_text(encoding='utf-8'))
+            self.assertIn('gmail.send', saved['scope'])
+            self.assertIn('youtube.upload', saved['scope'])
 
     def test_fresh_access_token_skips_the_network(self):
         def transport(*args, **kwargs):
@@ -135,7 +138,10 @@ class OAuthTests(unittest.TestCase):
             token = token_json(folder, time.time() - 10)
             credentials = Credentials(client_json(folder), token, transport=transport)
             self.assertEqual(credentials.authorization(), 'Bearer new-access')
-            self.assertEqual(json.loads(token.read_text())['refresh_token'], 'refresh')
+            saved = json.loads(token.read_text())
+            self.assertEqual(saved['refresh_token'], 'refresh')
+            self.assertNotIn('gmail.send', saved['scope'])
+            self.assertIn('youtube.upload', saved['scope'])
 
 
 class MetadataTests(unittest.TestCase):
