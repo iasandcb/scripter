@@ -296,6 +296,49 @@ class CliTests(unittest.TestCase):
                 self.run_main(['-i', str(audio), '--tighten', '--tighten-min-pause', '0.3',
                                '--tighten-keep-gap', '0.4'])
 
+    def test_default_applies_without_the_flag(self):
+        with tempfile.TemporaryDirectory() as folder:
+            audio, output = Path(folder) / 'talk.m4a', Path(folder) / 'talk.mp4'
+            _, render, assemble = self.run_main(['-i', str(audio), '-o', str(output)])
+            assemble.assert_called_once()
+            self.assertAlmostEqual(render.call_args.args[3], 4.4, places=2)
+            report = json.loads(output.with_suffix('.tighten.json').read_text(encoding='utf-8'))
+            self.assertTrue(report['applied'])
+            self.assertFalse(report['ambiguous'])
+
+    def test_no_tighten_keeps_the_full_timeline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            audio, output = Path(folder) / 'talk.m4a', Path(folder) / 'talk.mp4'
+            _, render, assemble = self.run_main(
+                ['-i', str(audio), '-o', str(output), '--no-tighten'])
+            assemble.assert_not_called()
+            self.assertEqual(render.call_args.args[3], 10)
+            shown = ''.join(item[1] for item in render.call_args.args[2] if item[0] == 'text')
+            self.assertIn('어', shown)
+            self.assertFalse(output.with_suffix('.tighten.json').exists())
+
+    def test_env_zero_and_flags_override_each_other(self):
+        with tempfile.TemporaryDirectory() as folder:
+            audio, output = Path(folder) / 'talk.m4a', Path(folder) / 'talk.mp4'
+            with patch.dict('os.environ', {'SCRIPTER_TIGHTEN': '0'}, clear=False):
+                _, render, assemble = self.run_main(['-i', str(audio), '-o', str(output)])
+            assemble.assert_not_called()
+            self.assertEqual(render.call_args.args[3], 10)
+            with patch.dict('os.environ', {'SCRIPTER_TIGHTEN': '0'}, clear=False):
+                _, _, assemble = self.run_main(['-i', str(audio), '-o', str(output), '--tighten'])
+            assemble.assert_called_once()
+            with patch.dict('os.environ', {'SCRIPTER_TIGHTEN': '1'}, clear=False):
+                _, render, assemble = self.run_main(
+                    ['-i', str(audio), '-o', str(output), '--no-tighten'])
+            assemble.assert_not_called()
+            self.assertEqual(render.call_args.args[3], 10)
+
+    def test_both_flags_are_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            audio = Path(folder) / 'talk.m4a'
+            with patch('sys.stderr'), self.assertRaises(SystemExit):
+                self.run_main(['-i', str(audio), '--tighten', '--no-tighten'])
+
     def test_env_turns_the_worker_flag_on_for_a_preview(self):
         with tempfile.TemporaryDirectory() as folder:
             audio, output = Path(folder) / 'talk.m4a', Path(folder) / 'talk.mp4'

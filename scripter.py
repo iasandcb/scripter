@@ -670,6 +670,16 @@ def _env_on(name):
     return os.environ.get(name, '').strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
+def _env_tighten(parser):
+    """Unset means on. 0/false/off/no means off. Anything else is a typo."""
+    raw = os.environ.get('SCRIPTER_TIGHTEN', '').strip().lower()
+    if raw in {'', '1', 'true', 'yes', 'on'}:
+        return True
+    if raw in {'0', 'false', 'no', 'off'}:
+        return False
+    parser.error('SCRIPTER_TIGHTEN은 1(켜기) 또는 0(끄기)이어야 합니다.')
+
+
 def _env_float(parser, name, default):
     raw = os.environ.get(name, '').strip()
     if not raw:
@@ -681,9 +691,17 @@ def _env_float(parser, name, default):
 
 
 def resolve_tighten_args(args, parser):
-    """CLI flags win. Otherwise the SCRIPTER_TIGHTEN* variables in .env."""
-    if not args.tighten and _env_on('SCRIPTER_TIGHTEN'):
-        args.tighten = True
+    """Tightening is on unless --no-tighten or SCRIPTER_TIGHTEN=0.
+
+    An explicit --tighten stays on even when the environment says 0.
+    --tighten-ambiguous stays off unless asked.
+    """
+    if args.tighten and args.no_tighten:
+        parser.error('--tighten과 --no-tighten은 함께 쓸 수 없습니다.')
+    if args.no_tighten:
+        args.tighten = False
+    elif not args.tighten:
+        args.tighten = _env_tighten(parser)
     if not args.tighten_dry_run and _env_on('SCRIPTER_TIGHTEN_DRY_RUN'):
         args.tighten_dry_run = True
     if not args.tighten_ambiguous and _env_on('SCRIPTER_TIGHTEN_AMBIGUOUS'):
@@ -733,7 +751,7 @@ def plan_tighten(args, words, stream, duration, end):
     ranges = tighten.kept_ranges(duration, cuts)
     edited = sum(stop - start for start, stop in ranges)
     if not ranges or edited < 0.5:
-        raise RuntimeError('타이트닝 후 영상이 0.5초보다 짧습니다. 기준을 완화하거나 --tighten을 끄세요.')
+        raise RuntimeError('타이트닝 후 영상이 0.5초보다 짧습니다. 기준을 완화하거나 --no-tighten으로 끄세요.')
     return tighten.remap_stream(stream, cuts), edited, ranges
 
 
@@ -1209,7 +1227,10 @@ def main(argv=None):
                         help='--correct-threshold를 넘겨도 교정본을 적용')
     parser.add_argument('--tighten', action='store_true',
                         help='긴 쉼, 단독 추임새(어·음·억·으), 웃음 구간을 잘라 영상과 글자 시각을 맞춥니다. '
-                             '기본은 꺼짐. .words.json의 원본 시각은 바꾸지 않습니다. 환경 변수 SCRIPTER_TIGHTEN=1')
+                             '기본은 켜짐. .words.json의 원본 시각은 바꾸지 않습니다. '
+                             '끄려면 --no-tighten 또는 SCRIPTER_TIGHTEN=0')
+    parser.add_argument('--no-tighten', action='store_true',
+                        help='쉼·추임새·웃음을 자르지 않습니다. 환경 변수 SCRIPTER_TIGHTEN=0과 같습니다.')
     parser.add_argument('--tighten-dry-run', action='store_true',
                         help='자르지 않고 제안만 출력 경로의 .tighten.json에 기록합니다. '
                              '환경 변수 SCRIPTER_TIGHTEN_DRY_RUN=1')

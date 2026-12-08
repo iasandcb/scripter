@@ -375,11 +375,16 @@ def pipeline_command(audio, output, options):
         command += ['--glossary', options.glossary]
     if options.spoken_math is not None:
         command += ['--spoken-math', str(options.spoken_math)]
-    if getattr(options, 'tighten', False):
+    # The child process also defaults to on, so an opt-out has to be explicit.
+    dry_run = getattr(options, 'tighten_dry_run', False)
+    enabled = not getattr(options, 'no_tighten', False) and getattr(options, 'tighten', True)
+    if enabled:
         command.append('--tighten')
-    if getattr(options, 'tighten_dry_run', False):
+    else:
+        command.append('--no-tighten')
+    if dry_run:
         command.append('--tighten-dry-run')
-    if getattr(options, 'tighten', False) or getattr(options, 'tighten_dry_run', False):
+    if enabled or dry_run:
         command += [
             '--tighten-min-pause', str(options.tighten_min_pause),
             '--tighten-keep-gap', str(options.tighten_keep_gap),
