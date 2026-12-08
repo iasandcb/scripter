@@ -122,6 +122,7 @@ class YoutubeTests(unittest.TestCase):
                  patch('scripter.Path.mkdir'), patch('scripter.Path.write_text'), \
                  patch('scripter.fetch_spoken_math', return_value=None), \
                  patch('scripter.probe', return_value=10), patch('scripter.render') as render, \
+                 patch('scripter.resolve_highlights', return_value=[]), \
                  patch('scripter.generate_youtube') as youtube:
                 main()
             self.assertEqual(render.call_args.args[1], Path('files/recording.mp4'))
@@ -137,6 +138,7 @@ class StageTests(unittest.TestCase):
              patch('scripter.Path.is_file', lambda path: path.suffix in ('.m4a', '.ttc') or path.exists()), \
              patch('scripter.probe', return_value=total), patch('scripter.mlx_available', return_value=mlx), \
              patch('scripter.transcribe', return_value=[{'text': '안녕하세요', 'start': 1, 'end': 2}]), \
+             patch('scripter.resolve_highlights', return_value=[]), \
              patch('scripter.render') as render, patch('scripter.generate_youtube') as youtube:
             main()
         return render, youtube
@@ -592,6 +594,7 @@ class CorrectionCliTests(unittest.TestCase):
              patch('scripter.Path.is_file', lambda path: path.suffix in ('.m4a', '.ttc') or path.exists()), \
              patch('scripter.probe', return_value=30), patch('scripter.mlx_available', return_value=False), \
              patch('scripter.transcribe', transcribe), patch('scripter.render') as render, \
+             patch('scripter.resolve_highlights', return_value=[]), \
              patch('scripter.generate_youtube') as youtube, patch('sys.stdout', stdout), patch('sys.stderr'):
             main()
         return transcribe, render, youtube, stdout

@@ -210,6 +210,7 @@ class CliTests(unittest.TestCase):
                  {'text': ' 어', 'start': 2.2, 'end': 2.5},
                  {'text': ' 다음', 'start': 8.0, 'end': 8.5}]) as transcribe, \
              patch('scripter.render') as render, \
+             patch('scripter.resolve_highlights', return_value=[]), \
              patch('scripter.tighten.assemble_audio') as assemble, \
              patch('sys.stdout'):
             main()
@@ -252,6 +253,7 @@ class CliTests(unittest.TestCase):
                          {'text': ' 어', 'start': 2.2, 'end': 2.5},
                          {'text': ' 다음', 'start': 8.0, 'end': 8.5}]), \
                      patch('scripter.render') as render, \
+                     patch('scripter.resolve_highlights', return_value=[]), \
                      patch('scripter.tighten.assemble_audio') as assemble:
                     main()
             assemble.assert_called_once()
