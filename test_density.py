@@ -11,10 +11,10 @@ from unittest.mock import patch
 
 from density import (
     CHUNK_INSTRUCTIONS, DATA_ONLY, FULL_INSTRUCTIONS, GMAIL_SEND_SCOPE, SCOPE_HINT,
-    already_sent, chunk_cues, deliver_saved_report, env_enabled, fallback_suggestions,
-    filler_summary, format_clock, format_cues, format_report, generate_report,
-    gmail_raw, local_stats, normalize_recipient, normalize_segments, parse_timed_transcript,
-    report_paths, resolve_density, save_report,
+    align_report_timeline, already_sent, chunk_cues, deliver_saved_report, env_enabled,
+    fallback_suggestions, filler_summary, format_clock, format_cues, format_report,
+    generate_report, gmail_raw, local_stats, normalize_recipient, normalize_segments,
+    parse_timed_transcript, report_paths, resolve_density, save_report,
 )
 from scripter import main, timed_transcript_from_output
 from worker import process_job, retry_pending
@@ -260,6 +260,90 @@ class ModelTests(unittest.TestCase):
         self.assertGreater(report['filler_sec'], 0)
 
 
+class TightenTimelineTests(unittest.TestCase):
+    def report(self):
+        segments = normalize_segments([
+            {'start': '00:00', 'end': '00:40', 'label': 'filler', 'kind': 'off-topic', 'reason': '장비'},
+            {'start': '00:40', 'end': '01:40', 'label': 'core', 'kind': '', 'reason': '주제'},
+        ], 100)
+        filler, share, kept = filler_summary(segments, 100)
+        return {
+            'duration_sec': 100, 'segments': segments,
+            'claims': ['시니어는 보험이다.'],
+            'thesis': {'time': '00:40', 'text': '시니어는 보험이다.'},
+            'suggestions': [
+                {'kind': 'cut', 'start': '00:00', 'end': '00:40', 'text': '장비 이야기는 빼도 됩니다.'},
+                {'kind': 'cut', 'start': '00:12', 'end': '00:18', 'text': '이미 빠진 웃음.'},
+                {'kind': 'opening', 'start': '', 'end': '', 'text': '시니어는 보험이다.'},
+            ],
+            'filler_sec': filler, 'filler_share': share, 'kept_sec': kept,
+            'laughter_count': 4, 'laughter_per_minute': 2.4,
+            'hesitation_count': 10, 'hesitation_per_minute': 6,
+            'hesitation_share': 0.1, 'partial': False, 'error': '',
+        }
+
+    def test_applied_cuts_move_suggestions_onto_the_video(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'video.mp4'
+            output.with_suffix('.tighten.json').write_text(json.dumps({
+                'applied': True, 'dry_run': False, 'range_start': 0,
+                'source_duration': 100, 'edited_duration': 90,
+                'cuts': [{'start': 10, 'end': 20, 'reason': 'pause', 'text': ''}],
+            }), encoding='utf-8')
+            report = align_report_timeline(self.report(), output, transcript_origin=0.0)
+        self.assertEqual(report['time_base'], 'edited')
+        self.assertEqual(report['duration_sec'], 90)
+        self.assertEqual(report['recording_duration_sec'], 100)
+        self.assertEqual([(seg['start_clock'], seg['end_clock'], seg['label']) for seg in report['segments']], [
+            ('00:00', '00:30', 'filler'), ('00:30', '01:30', 'core'),
+        ])
+        self.assertEqual(report['thesis']['time'], '00:30')
+        cuts = [item for item in report['suggestions'] if item['kind'] == 'cut']
+        self.assertEqual(cuts, [{
+            'kind': 'cut', 'start': '00:00', 'end': '00:30', 'text': '장비 이야기는 빼도 됩니다.',
+        }])
+        self.assertTrue(report['tighten_dropped'])
+        self.assertEqual(report['laughter_count'], 4)
+        text = format_report(report)
+        self.assertIn('타이트닝된 영상', text)
+        self.assertIn('타이트닝된 최종 영상 기준', text)
+        self.assertIn('00:00–00:30 자르기.', text)
+        self.assertNotIn('00:12', text)
+
+    def test_source_offset_and_a_dry_run_stay_on_the_recording(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'video.mp4'
+            output.with_suffix('.tighten.json').write_text(json.dumps({
+                'applied': True, 'dry_run': False, 'range_start': 300,
+                'source_duration': 100, 'edited_duration': 90,
+                'cuts': [{'start': 310, 'end': 320, 'reason': 'laughter', 'text': ''}],
+            }), encoding='utf-8')
+            report = self.report()
+            for seg in report['segments']:
+                seg['start'] += 300
+                seg['end'] += 300
+                seg['start_clock'] = format_clock(seg['start'])
+                seg['end_clock'] = format_clock(seg['end'])
+            report['duration_sec'] = 400
+            report['thesis']['time'] = '05:40'
+            report['suggestions'][0]['start'] = '05:00'
+            report['suggestions'][0]['end'] = '05:40'
+            report['suggestions'][1]['start'] = '05:12'
+            report['suggestions'][1]['end'] = '05:18'
+            moved = align_report_timeline(report, output)
+            self.assertEqual(moved['thesis']['time'], '00:30')
+            self.assertEqual(moved['suggestions'][0]['start'], '00:00')
+            output.with_suffix('.tighten.json').write_text(json.dumps({
+                'applied': False, 'dry_run': True, 'range_start': 0,
+                'source_duration': 100, 'edited_duration': 90, 'cuts': [],
+            }), encoding='utf-8')
+            preview = align_report_timeline(self.report(), output, transcript_origin=0.0)
+        self.assertEqual(preview['time_base'], 'recording')
+        self.assertTrue(preview['tighten_dry_run'])
+        self.assertEqual(preview['thesis']['time'], '00:40')
+        self.assertIn('원본 녹음 기준', format_report(preview))
+
+
 class SaveTests(unittest.TestCase):
     def test_markdown_and_json_land_beside_the_video(self):
         cues, duration = parse_timed_transcript('00:00 어\n00:10 핵심입니다.\n')
@@ -469,7 +553,7 @@ class PipelineHookTests(unittest.TestCase):
                  patch('scripter.Path.is_file', lambda path: path.suffix in ('.m4a', '.ttc', '.json') or path.exists()), \
                  patch('scripter.probe', return_value=10), patch('scripter.mlx_available', return_value=False), \
                  patch('scripter.render', side_effect=AssertionError('render')), \
-                 patch('density.generate_and_save', side_effect=boom):
+                 patch('scripter.save_aligned_density', side_effect=boom):
                 main(argv)
 
     def test_density_only_does_not_render_or_call_production(self):
@@ -477,11 +561,11 @@ class PipelineHookTests(unittest.TestCase):
             captions = Path(folder) / 'captions.txt'
             captions.write_text('00:01 안녕하세요.\n01:52 시니어 개발자는 보험이다.\n', encoding='utf-8')
             output = Path(folder) / 'video.mp4'
-            with patch.dict(os.environ, {'OPENAI_API_KEY': 'test'}), \
+            with patch.dict(os.environ, {'OPENAI_API_KEY': 'test', 'SCRIPTER_TIGHTEN': '0'}), \
                  patch('scripter.fetch_spoken_math', side_effect=AssertionError('production')), \
                  patch('scripter.render', side_effect=AssertionError('render')), \
-                 patch('density.generate_and_save', return_value=output.with_suffix('.density.md')) as generate:
-                main(['--density-only', '--density-captions', str(captions), '-o', str(output)])
+                 patch('scripter.save_aligned_density', return_value=output.with_suffix('.density.md')) as generate:
+                main(['--density-only', '--density-captions', str(captions), '-o', str(output), '--no-tighten'])
             generate.assert_called_once()
             self.assertIn('안녕하세요', generate.call_args.args[1])
 

@@ -123,6 +123,8 @@ def interpret_progress(line, message, percent):
     """Map a pipeline log line onto a lease progress report."""
     if line.startswith('내용 밀도'):
         return '내용 밀도 리포트 작성 중', max(percent, 86)
+    if '타이트닝' in line:
+        return '무음·추임새 정리 중', max(percent, 44)
     if '교정' in line:
         return '전사문 교정 중', max(percent, 38)
     if '유튜브' in line or '썸네일' in line or '챕터' in line:
@@ -375,6 +377,27 @@ def pipeline_command(audio, output, options):
         command += ['--glossary', options.glossary]
     if options.spoken_math is not None:
         command += ['--spoken-math', str(options.spoken_math)]
+    # The child process also defaults to on, so an opt-out has to be explicit.
+    dry_run = getattr(options, 'tighten_dry_run', False)
+    enabled = not getattr(options, 'no_tighten', False) and getattr(options, 'tighten', True)
+    if enabled:
+        command.append('--tighten')
+    else:
+        command.append('--no-tighten')
+    if dry_run:
+        command.append('--tighten-dry-run')
+    if enabled or dry_run:
+        command += [
+            '--tighten-min-pause', str(options.tighten_min_pause),
+            '--tighten-keep-gap', str(options.tighten_keep_gap),
+            '--tighten-fade', str(options.tighten_fade),
+            '--tighten-isolation', str(options.tighten_isolation),
+        ]
+        if getattr(options, 'tighten_ambiguous', False):
+            command.append('--tighten-ambiguous')
+        extra = getattr(options, 'tighten_extra', None)
+        if extra:
+            command += ['--tighten-extra', extra]
     if getattr(options, 'density', False):
         command.append('--density')
         command += ['--density-model', getattr(options, 'density_model', None) or options.youtube_model]

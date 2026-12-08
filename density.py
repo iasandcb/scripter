@@ -18,6 +18,7 @@ import time
 from email.message import EmailMessage
 from pathlib import Path
 
+import tighten
 from net import atomic_write, error_text
 from youtube_upload import GMAIL_SEND_SCOPE, Credentials, resolve_client_secret, resolve_token_file
 
@@ -392,7 +393,13 @@ def format_report(report):
     filler = float(report.get('filler_sec') or 0)
     total, cut, kept = _shown_lengths(duration, filler)
     lines = ['# 내용 밀도', '']
-    lines.append(f'- 길이: {format_clock(total)}')
+    if report.get('time_base') == 'edited':
+        lines.append(f'- 길이: {format_clock(total)} (타이트닝된 영상)')
+        recording = report.get('recording_duration_sec')
+        if recording:
+            lines.append(f'- 원본 녹음: {format_clock(recording)}')
+    else:
+        lines.append(f'- 길이: {format_clock(total)}')
     if report.get('segments'):
         lines.append(f'- 군더더기: 약 {_percent(report.get("filler_share") or 0)} '
                      f'({format_clock(cut)}) · 빼면 약 {format_clock(kept)}')
@@ -407,6 +414,15 @@ def format_report(report):
                  f'단어의 {_percent(report.get("hesitation_share") or 0)})')
     lines.append('')
     lines.append('머뭇거림은 어·음·아·에·응과 그러니까·아무튼·하여튼·있잖아요처럼, 그 자체로는 내용이 없는 말만 셉니다.')
+    if report.get('time_base') == 'edited':
+        lines.append('구간과 자를 시각은 타이트닝된 최종 영상 기준입니다. 웃음·머뭇거림 횟수는 원본 전사 기준입니다.')
+    elif report.get('time_base') == 'recording':
+        if report.get('tighten_dry_run'):
+            lines.append('타이트닝은 미리보기만 했습니다. 구간과 자를 시각은 원본 녹음 기준입니다.')
+        else:
+            lines.append('구간과 자를 시각은 원본 녹음 기준입니다.')
+    if report.get('tighten_dropped'):
+        lines.append('타이트닝으로 이미 빠진 구간은 제안에서 뺐습니다.')
     if report.get('partial'):
         lines.append('일부 구간은 응답을 받지 못해 빠져 있습니다. 업로드는 이 리포트와 상관없이 진행됩니다.')
     elif report.get('error') and not report.get('segments'):
@@ -705,6 +721,126 @@ def generate_report(text, model, request, duration=None, sleep=time.sleep, attem
     except Exception as error:
         report['error'] = _clip(error, 300)
         return report
+
+
+def read_tighten_report(output):
+    path = Path(output).with_suffix('.tighten.json')
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def clip_cuts(data):
+    """Cuts from `.tighten.json` on the clip timeline (source time minus `range_start`)."""
+    offset = float(data.get('range_start') or 0)
+    cuts = []
+    for item in data.get('cuts') or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            start = float(item['start']) - offset
+            end = float(item['end']) - offset
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end - start >= 0.02:
+            cuts.append(tighten.Cut(start, end, str(item.get('reason') or ''), str(item.get('text') or '')))
+    cuts.sort(key=lambda cut: (cut.start, cut.end))
+    return cuts
+
+
+def _on_video(moment, cuts, origin):
+    return tighten.remap_time(moment - origin, cuts)
+
+
+def apply_edited_timeline(report, cuts, origin, edited_duration, recording_duration):
+    """Move segment and suggestion clocks onto the tightened video.
+
+    Moments inside a removed span land on the join, so a suggestion that was
+    only laughter or silence disappears. Transcript counts are left as they are.
+    """
+    origin = float(origin or 0)
+
+    def shift(moment):
+        return _on_video(moment, cuts, origin)
+
+    segments = []
+    for seg in report.get('segments') or []:
+        start, end = shift(seg['start']), shift(seg['end'])
+        if end - start < 0.5:
+            continue
+        moved = dict(seg, start=start, end=end)
+        moved['start_clock'] = format_clock(start)
+        moved['end_clock'] = format_clock(end)
+        segments.append(moved)
+    suggestions = []
+    dropped = False
+    for item in report.get('suggestions') or []:
+        if item.get('kind') != 'cut':
+            suggestions.append(item)
+            continue
+        start, end = parse_clock(item.get('start')), parse_clock(item.get('end'))
+        if start is None or end is None:
+            continue
+        start, end = shift(start), shift(end)
+        if end - start < 1:
+            dropped = True
+            continue
+        suggestions.append(dict(item, start=format_clock(start), end=format_clock(end)))
+    suggestions.sort(key=lambda item: (
+        0 if item.get('kind') == 'cut' else 1,
+        -((parse_clock(item.get('end')) or 0) - (parse_clock(item.get('start')) or 0)),
+    ))
+    thesis = dict(report.get('thesis') or {})
+    seconds = parse_clock(thesis.get('time'))
+    if seconds is not None:
+        thesis['time'] = format_clock(shift(seconds))
+    filler, share, kept = filler_summary(segments, edited_duration)
+    report['segments'] = segments
+    report['suggestions'] = suggestions
+    report['thesis'] = {'time': thesis.get('time') or '', 'text': thesis.get('text') or ''}
+    report['recording_duration_sec'] = recording_duration
+    report['duration_sec'] = edited_duration
+    report['filler_sec'] = filler
+    report['filler_share'] = share
+    report['kept_sec'] = kept
+    report['time_base'] = 'edited'
+    report['tighten_dropped'] = dropped
+    return report
+
+
+def align_report_timeline(report, output, transcript_origin=None):
+    """Map a recording-time report onto the tightened video when that video exists.
+
+    `transcript_origin` is the source time of 0:00 in the transcript. Pass 0
+    when the transcript is already clip-relative. None uses `range_start`
+    from `.tighten.json`, which matches `.words.json`.
+    """
+    data = read_tighten_report(output)
+    if transcript_origin is None:
+        transcript_origin = float((data or {}).get('range_start') or 0)
+    if not data or not data.get('applied'):
+        report['time_base'] = 'recording'
+        report['tighten_dry_run'] = bool(data and data.get('dry_run'))
+        return report
+    cuts = clip_cuts(data)
+    if not cuts:
+        report['time_base'] = 'recording'
+        return report
+    try:
+        edited = float(data.get('edited_duration'))
+    except (TypeError, ValueError):
+        edited = 0.0
+    if edited <= 0:
+        edited = tighten.edited_duration(max(0.0, float(report.get('duration_sec') or 0) - transcript_origin), cuts)
+    try:
+        recording = float(data.get('source_duration'))
+    except (TypeError, ValueError):
+        recording = float(report.get('duration_sec') or 0)
+    return apply_edited_timeline(report, cuts, transcript_origin, edited, recording)
 
 
 def report_paths(output):
