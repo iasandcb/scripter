@@ -15,6 +15,7 @@ from typing import NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from dotenv import load_dotenv
+import tighten
 import worker
 import youtube_upload
 
@@ -612,6 +613,130 @@ def edit_stream(stream, text):
     return result
 
 
+def display_spans(source_words, stream):
+    """Acoustic `{text, start, end}` for the words the aligned stream shows.
+
+    Unchanged words keep the recognizer's start and end, so a cut covers the
+    spoken word and not only the moment its last character is typed.
+    Replacements (a corrected word, a formula) take the time of the source
+    words they replace. Deleted words are left out, and a long deletion can
+    then be tightened as a pause. `protect` marks a formula span.
+    """
+    source_tokens = []
+    for word in source_words:
+        text = '' if word.get('text') is None else str(word.get('text'))
+        source_tokens.append({
+            'key': text.strip(), 'text': text,
+            'start': float(word['start']), 'end': float(word['end']),
+        })
+    edited = []
+    for token in stream_tokens(stream):
+        if 'chars' in token:
+            edited.append({'key': token['key'], 'text': token['text'], 'protect': False})
+        elif token.get('key') == '\0math':
+            edited.append({'key': '\0math', 'text': token.get('source') or '', 'protect': True})
+    matcher = difflib.SequenceMatcher(
+        None, [token['key'] for token in source_tokens],
+        [token['key'] for token in edited], autojunk=False)
+    spans = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == 'equal':
+            for src, edt in zip(source_tokens[i1:i2], edited[j1:j2]):
+                spans.append({'text': edt['text'], 'start': src['start'], 'end': src['end'],
+                              'protect': edt['protect']})
+            continue
+        if tag == 'delete' or not edited[j1:j2]:
+            continue
+        group = edited[j1:j2]
+        if i1 < i2:
+            start, end = source_tokens[i1]['start'], source_tokens[i2 - 1]['end']
+        elif source_tokens:
+            start = end = source_tokens[i1]['start'] if i1 < len(source_tokens) else source_tokens[-1]['end']
+        else:
+            start = end = 0.0
+        weights = [max(1, len((token['text'] or '').strip())) for token in group]
+        total = sum(weights) or 1
+        width = max(0.0, end - start)
+        cursor = start
+        for token, weight in zip(group, weights):
+            piece = width * weight / total
+            spans.append({'text': token['text'], 'start': cursor, 'end': cursor + piece,
+                          'protect': token['protect']})
+            cursor += piece
+    return spans
+
+
+def _env_on(name):
+    return os.environ.get(name, '').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+def _env_float(parser, name, default):
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        parser.error(f'{name}은 숫자여야 합니다.')
+
+
+def resolve_tighten_args(args, parser):
+    """CLI flags win. Otherwise the SCRIPTER_TIGHTEN* variables in .env."""
+    if not args.tighten and _env_on('SCRIPTER_TIGHTEN'):
+        args.tighten = True
+    if not args.tighten_dry_run and _env_on('SCRIPTER_TIGHTEN_DRY_RUN'):
+        args.tighten_dry_run = True
+    if not args.tighten_ambiguous and _env_on('SCRIPTER_TIGHTEN_AMBIGUOUS'):
+        args.tighten_ambiguous = True
+    if args.tighten_min_pause is None:
+        args.tighten_min_pause = _env_float(parser, 'SCRIPTER_TIGHTEN_MIN_PAUSE', tighten.DEFAULT_MIN_PAUSE)
+    if args.tighten_keep_gap is None:
+        args.tighten_keep_gap = _env_float(parser, 'SCRIPTER_TIGHTEN_KEEP_GAP', tighten.DEFAULT_KEEP_GAP)
+    if args.tighten_fade is None:
+        args.tighten_fade = _env_float(parser, 'SCRIPTER_TIGHTEN_FADE', tighten.DEFAULT_FADE)
+    if args.tighten_isolation is None:
+        args.tighten_isolation = _env_float(parser, 'SCRIPTER_TIGHTEN_ISOLATION', tighten.DEFAULT_ISOLATION)
+    if args.tighten_extra is None:
+        args.tighten_extra = os.environ.get('SCRIPTER_TIGHTEN_EXTRA', '').strip()
+    config = tighten.TightenConfig(
+        min_pause=args.tighten_min_pause, keep_gap=args.tighten_keep_gap, fade=args.tighten_fade,
+        ambiguous=bool(args.tighten_ambiguous), extra_fillers=tighten.parse_extra(args.tighten_extra),
+        isolation=args.tighten_isolation)
+    if args.tighten or args.tighten_dry_run:
+        try:
+            tighten.validate_config(config)
+        except ValueError as error:
+            parser.error(str(error))
+    args.tighten_config = config
+    return args
+
+
+def plan_tighten(args, words, stream, duration, end):
+    """Write `.tighten.json` and, unless this is a dry run, remap `stream`.
+
+    `.words.json` is left on the original timeline. The returned ranges are
+    clip-relative pieces of audio to concatenate; None keeps the original audio.
+    """
+    if not (args.tighten or args.tighten_dry_run):
+        return stream, duration, None
+    dry_run = bool(args.tighten_dry_run) or not args.tighten
+    # --no-video only records the plan. Chapters and the render share one timeline.
+    applied = not dry_run and not args.no_video
+    config = args.tighten_config
+    spans = display_spans(crop_words(words, args.start, end), stream)
+    cuts = tighten.plan_cuts(spans, duration, config)
+    report = args.output.with_suffix('.tighten.json')
+    tighten.write_report(report, cuts, duration, config, dry_run=dry_run, offset=args.start, applied=applied)
+    print(tighten.summary_line(cuts, dry_run=dry_run, report_name=report.name), flush=True)
+    if not applied or not cuts:
+        return stream, duration, None
+    ranges = tighten.kept_ranges(duration, cuts)
+    edited = sum(stop - start for start, stop in ranges)
+    if not ranges or edited < 0.5:
+        raise RuntimeError('타이트닝 후 영상이 0.5초보다 짧습니다. 기준을 완화하거나 --tighten을 끄세요.')
+    return tighten.remap_stream(stream, cuts), edited, ranges
+
+
 def timeline(stream, font, width, lines, math_lines=lambda source: 1):
     """Wrap by pixel width; clear immediately before the first character (or
     formula) that doesn't fit the page. A page is a tuple of rows - a text
@@ -674,7 +799,7 @@ def render_math(sources, font_size, color):
     return images
 
 
-def render(audio, output, stream, duration, args):
+def render(audio, output, stream, duration, args, seek=None):
     from PIL import Image, ImageDraw, ImageFont
     font = ImageFont.truetype(str(args.font), args.font_size)
     margin = args.margin
@@ -695,7 +820,9 @@ def render(audio, output, stream, duration, args):
     math_lines = lambda source: (images[source].height + spacing) / line_height if source in images else 0
     events = timeline(stream, font, text_width, rows, math_lines)
     times = [event[0] for event in events]
-    cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{args.width}x{args.height}', '-r', str(args.fps), '-i', '-', '-ss', str(args.start), '-i', str(audio), '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart', '-t', str(duration), str(output)]
+    if seek is None:
+        seek = args.start
+    cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{args.width}x{args.height}', '-r', str(args.fps), '-i', '-', '-ss', str(seek), '-i', str(audio), '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart', '-t', str(duration), str(output)]
     process = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     previous, frame = None, None
     try:
@@ -1080,6 +1207,27 @@ def main(argv=None):
                         help='바뀐 단어 비율이 이 값을 넘으면 교정본을 쓰지 않음 (기본 0.1)')
     parser.add_argument('--correct-force', action='store_true',
                         help='--correct-threshold를 넘겨도 교정본을 적용')
+    parser.add_argument('--tighten', action='store_true',
+                        help='긴 쉼, 단독 추임새(어·음·억·으), 웃음 구간을 잘라 영상과 글자 시각을 맞춥니다. '
+                             '기본은 꺼짐. .words.json의 원본 시각은 바꾸지 않습니다. 환경 변수 SCRIPTER_TIGHTEN=1')
+    parser.add_argument('--tighten-dry-run', action='store_true',
+                        help='자르지 않고 제안만 출력 경로의 .tighten.json에 기록합니다. '
+                             '환경 변수 SCRIPTER_TIGHTEN_DRY_RUN=1')
+    parser.add_argument('--tighten-min-pause', type=float, default=None,
+                        help=f'이 초보다 긴 쉼만 줄입니다 (기본 {tighten.DEFAULT_MIN_PAUSE}, SCRIPTER_TIGHTEN_MIN_PAUSE)')
+    parser.add_argument('--tighten-keep-gap', type=float, default=None,
+                        help=f'줄인 쉼 자리에 남길 무음 초 (기본 {tighten.DEFAULT_KEEP_GAP}, SCRIPTER_TIGHTEN_KEEP_GAP)')
+    parser.add_argument('--tighten-fade', type=float, default=None,
+                        help=f'자른 경계의 페이드 초. 길이는 줄이지 않습니다 (기본 {tighten.DEFAULT_FADE}, SCRIPTER_TIGHTEN_FADE)')
+    parser.add_argument('--tighten-ambiguous', action='store_true',
+                        help='그/뭐/이제/근데를, 앞뒤 본말과 붙어 있지 않을 때만 추임새로 자릅니다. '
+                             '환경 변수 SCRIPTER_TIGHTEN_AMBIGUOUS=1')
+    parser.add_argument('--tighten-extra', default=None,
+                        help='추가로 항상 자를 단독 토큰. 쉼표로 구분하며, 붙어 있는 말도 자릅니다. '
+                             '환경 변수 SCRIPTER_TIGHTEN_EXTRA')
+    parser.add_argument('--tighten-isolation', type=float, default=None,
+                        help=f'--tighten-ambiguous에서 앞뒤 말과의 간격이 이 초 미만이면 본말로 봅니다 '
+                             f'(기본 {tighten.DEFAULT_ISOLATION}, SCRIPTER_TIGHTEN_ISOLATION)')
     parser.add_argument('--engine', choices=('auto', 'mlx', 'faster-whisper', 'modal'), default='auto',
                         help='음성 인식 엔진: mlx(Apple Silicon GPU), faster-whisper(CPU), modal(Modal GPU의 faster-whisper). auto는 가능하면 mlx')
     parser.add_argument('--model', help='tiny/base/small/medium/large-v3/large-v3-turbo '
@@ -1108,6 +1256,7 @@ def main(argv=None):
                         help=f'수식 말 규칙을 받을 주소 (기본 {SPOKEN_MATH_URL}, 받은 규칙은 {SPOKEN_MATH_CACHE}에 저장). '
                         '빈 값이면 받지 않고 저장된 파일만 사용')
     args = parser.parse_args(argv)
+    resolve_tighten_args(args, parser)
     worker.validate_worker_args(args, parser)
     if args.category or args.tags is not None:
         if not (args.upload or args.worker):
@@ -1257,13 +1406,22 @@ def main(argv=None):
         stream = edit_stream(stream, text)
     else:
         document.write_text(text, encoding='utf-8')
+    stream, duration, tight_ranges = plan_tighten(args, words, stream, duration, end)
     if args.no_video:
         print(f'전사문 완료: {transcript.resolve()}, {document.resolve()}')
         return
     if args.chapters:
         generate_chapters(timed_text(stream), duration, args.output, args.youtube_model)
         return
-    render(args.audio, args.output, stream, duration, args)
+    if tight_ranges:
+        tight_audio = args.output.with_suffix('.tighten.flac')
+        try:
+            tighten.assemble_audio(args.audio, tight_audio, tight_ranges, args.start, args.tighten_config.fade)
+            render(tight_audio, args.output, stream, duration, args, seek=0)
+        finally:
+            tight_audio.unlink(missing_ok=True)
+    else:
+        render(args.audio, args.output, stream, duration, args)
     if args.youtube:
         try:
             generate_youtube(text, args.output, args.youtube_model, args.youtube_image_model,

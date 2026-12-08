@@ -164,11 +164,28 @@ class PipelineCommandTests(unittest.TestCase):
         self.assertNotIn('--glossary', command)
         options.glossary = ''
         self.assertIn('--glossary', pipeline_command(Path('in.m4a'), Path('out.mp4'), options))
+        self.assertNotIn('--tighten', command)
+        options.tighten = True
+        options.tighten_dry_run = False
+        options.tighten_ambiguous = True
+        options.tighten_min_pause = 1.5
+        options.tighten_keep_gap = 0.4
+        options.tighten_fade = 0.015
+        options.tighten_isolation = 0.45
+        options.tighten_extra = '아,자'
+        tightened = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
+        self.assertIn('--tighten', tightened)
+        self.assertIn('--tighten-ambiguous', tightened)
+        self.assertIn('--tighten-extra', tightened)
+        self.assertEqual(tightened[tightened.index('--tighten-extra') + 1], '아,자')
+        self.assertNotIn('안녕하세요', ' '.join(tightened))
 
     def test_progress_mapping_and_names(self):
         self.assertEqual(interpret_progress('인식: 0.0 / 10.0초 (50.0%)', '시작', 0), ('음성 인식 중', 20))
         self.assertEqual(interpret_progress('렌더링: 5.0 / 10.0초 (50.0%)', '음성 인식 중', 20)[0], '영상 렌더링 중')
         self.assertEqual(interpret_progress('교정 중...', '음성 인식 중', 20)[0], '전사문 교정 중')
+        self.assertEqual(interpret_progress('타이트닝: 3곳, 4.0초 제거 (video.tighten.json)', '전사문 교정 중', 40),
+                         ('무음·추임새 정리 중', 44))
         self.assertEqual(audio_extension('audio/mpeg; codecs=mp3'), '.mp3')
         self.assertEqual(audio_extension(None, 'attachment; filename="talk.wav"'), '.wav')
         self.assertEqual(safe_component('job/1'), 'job_1')
