@@ -35,12 +35,9 @@ OVERRIDE_BULLET = 80
 ANCHOR_SLACK = 20.0
 SNAP_SLACK = 8.0
 
-BG = '#111827'
-FG = '#f9fafb'
-AMBER = '#f59e0b'
-PAST = '#f59e0b'
-CURRENT = '#fde68a'
-FUTURE = '#334155'
+# Neutral dark gray. #111827 is the caption background and is slightly blue.
+BG = '#1a1a1a'
+FG = '#ffffff'
 EMPHASIS_LABEL = '핵심'
 
 _TOKEN = re.compile(r'[0-9A-Za-z가-힣]{2,}')
@@ -690,11 +687,8 @@ def render_image(size, font_path, font_size, state):
     width, height = size
     image = Image.new('RGB', (width, height), BG)
     draw = ImageDraw.Draw(image)
-    bar = max(14, int(width * 0.009))
-    draw.rectangle((0, 0, bar, height), fill=AMBER)
-    margin = max(int(bar + 36), int(width * 0.062))
+    margin = max(72, int(width * 0.062))
     rects = progress_rects(width, height, state.get('count') or 1, margin)
-    _paint_progress(draw, rects, state.get('index') or 0)
     label_size = max(36, int(height * 0.04))
     label_font = _load_font(font_path, label_size)
     count = max(1, int(state.get('count') or 1))
@@ -714,35 +708,19 @@ def render_image(size, font_path, font_size, state):
     return image
 
 
-def _paint_progress(draw, rects, index):
-    for position, (left, top, right, bottom) in enumerate(rects):
-        if position == index:
-            color = CURRENT
-            pad = max(3, (bottom - top) // 3)
-            draw.rectangle((left, top - pad, right, bottom + pad), fill=color)
-        elif position < index:
-            color = PAST
-            draw.rectangle((left, top, right, bottom), fill=color)
-        else:
-            color = FUTURE
-            draw.rectangle((left, top, right, bottom), fill=color)
-
-
 def _paint_chapter(draw, font_path, font_size, title, bullets, margin, top, bottom, width, height):
     title_size = max(int(font_size), int(height * 0.086))
     body_size = max(int(font_size * 0.72), int(height * 0.054))
     min_body = max(34, int(height * 0.036))
     title_lines, bullet_lines = [], []
     title_font = body_font = None
-    title_gap = body_gap = bullet_gap = marker = 0
+    title_gap = body_gap = bullet_gap = 0
     text_width = width - margin * 2
     while True:
         title_font = _load_font(font_path, title_size)
         body_font = _load_font(font_path, body_size)
         title_lines = _wrap(title, title_font, text_width, 2) or ([title] if title else [])
-        marker = max(18, int(body_size * 0.42))
-        bullet_width = text_width - marker - int(body_size * 0.55)
-        bullet_lines = [_wrap(bullet, body_font, bullet_width, 2) or [bullet] for bullet in bullets]
+        bullet_lines = [_wrap(bullet, body_font, text_width, 2) or [bullet] for bullet in bullets]
         title_gap = int(title_size * 1.32)
         body_gap = int(body_size * 1.38)
         bullet_gap = int(body_size * 0.62)
@@ -766,16 +744,10 @@ def _paint_chapter(draw, font_path, font_size, title, bullets, margin, top, bott
         draw.text((margin, y), line, font=title_font, fill=FG)
         y += title_gap
     if bullets:
-        rule_y = y + int(height * 0.012)
-        draw.rectangle((margin, rule_y, margin + int(width * 0.08), rule_y + max(6, int(height * 0.007))),
-                       fill=AMBER)
-        y = rule_y + int(height * 0.04)
-        text_x = margin + marker + int(body_size * 0.45)
+        y += int(height * 0.04)
         for lines in bullet_lines:
-            center = y + body_gap * 0.42
-            draw.ellipse((margin, center - marker / 2, margin + marker, center + marker / 2), fill=AMBER)
             for line in lines:
-                draw.text((text_x, y), line, font=body_font, fill=FG)
+                draw.text((margin, y), line, font=body_font, fill=FG)
                 y += body_gap
             y += bullet_gap
 
@@ -796,14 +768,12 @@ def _paint_emphasis(draw, font_path, font_size, text, margin, top, bottom, width
         if block <= max(1, (bottom - top) * 0.72) or quote_size <= min_quote:
             break
         quote_size -= 4
-    draw.text((margin, top), EMPHASIS_LABEL, font=label_font, fill=AMBER)
+    draw.text((margin, top), EMPHASIS_LABEL, font=label_font, fill=FG)
     block = gap * max(1, len(lines))
     y = top + (bottom - top - block) / 2
     for line in lines:
         draw.text((margin, y), line, font=quote_font, fill=FG)
         y += gap
-    rule = y + int(height * 0.01)
-    draw.rectangle((margin, rule, margin + int(width * 0.11), rule + max(8, int(height * 0.008))), fill=AMBER)
 
 
 def render_png(path, size, font_path, font_size, state):

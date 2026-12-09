@@ -175,8 +175,15 @@ class RenderTests(unittest.TestCase):
         opening = render_image(size, FONT, 64, title)
         bullets = render_image(size, FONT, 64, full)
         quote = render_image(size, FONT, 64, emphasis)
-        self.assertEqual(opening.getpixel((4, 40)), (0xf5, 0x9e, 0x0b))
-        self.assertEqual(opening.getpixel((40, 12)), (0x11, 0x18, 0x27))
+        bg = (0x1a, 0x1a, 0x1a)
+        self.assertEqual(opening.getpixel((4, 40)), bg)
+        self.assertEqual(opening.getpixel((40, 12)), bg)
+        for image in (opening, bullets, quote):
+            for y in range(0, image.size[1], 6):
+                for x in range(0, image.size[0], 6):
+                    red, green, blue = image.getpixel((x, y))
+                    self.assertEqual(red, green)
+                    self.assertEqual(green, blue)
         self.assertNotEqual(opening.tobytes(), bullets.tobytes())
         self.assertNotEqual(bullets.tobytes(), quote.tobytes())
         # Bullets paint below the title. A title-only slide leaves that band empty.
@@ -185,13 +192,10 @@ class RenderTests(unittest.TestCase):
                           for x in range(120, 1100, 5))]
         self.assertTrue(changed)
         self.assertGreater(max(changed), 360)
-        self.assertEqual(opening.getpixel((220, max(changed))), (0x11, 0x18, 0x27))
-        rects = slides.progress_rects(*size, 4)
-        current = rects[0]
-        # index 0 grows the first segment. A later segment stays the track color.
-        later = rects[2]
-        self.assertEqual(opening.getpixel((current[0] + 4, current[1])), (0xfd, 0xe6, 0x8a))
-        self.assertEqual(opening.getpixel((later[0] + 4, (later[1] + later[3]) // 2)), (0x33, 0x41, 0x55))
+        self.assertEqual(opening.getpixel((220, max(changed))), bg)
+        # The chapter counter stays, in white, with no colored bar.
+        self.assertTrue(any(opening.getpixel((x, 50)) == (255, 255, 255)
+                            for x in range(size[0] - 280, size[0] - 40)))
 
     def test_ffmpeg_holds_each_still_for_its_span(self):
         chapters = [{'title': '보험', 'start': 0, 'bullets': [{'text': '시니어는 보험이다', 'at': 1.0}]}]
