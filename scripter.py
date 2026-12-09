@@ -16,6 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from dotenv import load_dotenv
 import highlights
+import slides
 import tighten
 import worker
 import youtube_upload
@@ -1280,6 +1281,91 @@ def save_aligned_density(output, text, duration, model, transcript_origin=None):
     return save_report(output, report)
 
 
+def render_slides(audio, output, plan, duration, args, seek=None):
+    """Still slides, one PNG per change, concatenated by ffmpeg."""
+    if seek is None:
+        seek = args.start
+    slides.encode(
+        audio, output, plan['segments'], duration, args.font, args.font_size,
+        args.width, args.height, args.fps, seek=seek)
+
+
+def _clip_error(error):
+    detail = ' '.join(str(error).split())
+    if len(detail) > 240:
+        detail = detail[:240] + '…'
+    return detail
+
+
+def resolve_slides(args, transcript, timed, cuts, edited_duration, cards):
+    """Slide plan for this render, or None to keep the typing captions.
+
+    A saved `<output>.slides.json` is reused when the corrected transcript
+    matches. `override: true` keeps the owner's video times and skips the model.
+    No key, a failed request, or an empty plan never fails the job.
+    """
+    if not getattr(args, 'slides', True) or args.no_video or args.chapters:
+        return None
+    path = args.output.with_suffix('.slides.json')
+    digest = highlights.transcript_digest(transcript)
+    existing = slides.read_sidecar(path)
+    if slides.reusable(existing, digest):
+        try:
+            plan = slides.plan_from_saved(existing, cuts, edited_duration, cards)
+        except Exception as error:
+            if existing.get('override'):
+                print(f'장표: 고친 파일을 읽지 못했습니다. 자막으로 진행합니다: {_clip_error(error)}',
+                      flush=True)
+                return None
+            print(f'장표: 파일을 읽지 못했습니다. 다시 만듭니다: {_clip_error(error)}', flush=True)
+        else:
+            if plan is None:
+                print('장표: 저장된 내용으로 장을 만들지 못했습니다. 자막으로 진행합니다.', flush=True)
+                return None
+            if not existing.get('override'):
+                slides.write_sidecar(path, slides.sidecar_payload(existing, plan['chapters'], digest))
+            note = '직접 고친 내용' if existing.get('override') else '저장된 내용'
+            print(slides.summary_line(len(plan['chapters']), path.name, note), flush=True)
+            return plan
+    if not os.environ.get('OPENAI_API_KEY', '').strip():
+        print('장표: API 키가 없어 자막으로 진행합니다.', flush=True)
+        return None
+    print('장표 만드는 중...', flush=True)
+    try:
+        plan = _request_slide_plan(args, timed, cuts, edited_duration, digest, cards, path)
+    except Exception as error:
+        print(f'장표: 만들지 못했습니다. 자막으로 진행합니다: {_clip_error(error)}', flush=True)
+        return None
+    print(slides.summary_line(len(plan['chapters']), path.name), flush=True)
+    return plan
+
+
+def _request_slide_plan(args, timed, cuts, duration, digest, cards, path):
+    content = bool(getattr(args, 'content_chapters', True))
+    raw = fetch_chapters(timed, args.youtube_model, content=content)
+    source = slides.chapters_from_model(raw, fold=content)
+    if not source and content:
+        print('장표: 내용 기준 챕터를 만들지 못해 이전 방식으로 다시 고릅니다.', flush=True)
+        raw = fetch_chapters(timed, args.youtube_model, content=False)
+        source = slides.chapters_from_model(raw, fold=False)
+    if not source:
+        raise RuntimeError('챕터가 없습니다')
+    body = responses_json(
+        slides.bullet_request(timed, source, args.youtube_model),
+        '장표 응답이 비어 있거나 형식이 잘못되었습니다.')
+    bound = slides.bind_bullets(source, body, slides.transcript_cues(timed))
+    if not any(chapter.get('title') for chapter in bound):
+        raise RuntimeError('장표가 비었습니다')
+    saved = slides.build_sidecar(bound, cuts, duration, digest)
+    if not saved['chapters']:
+        raise RuntimeError('장표 시각을 맞추지 못했습니다')
+    slides.write_sidecar(path, saved)
+    plan = slides.plan_from_saved(saved, cuts, duration, cards)
+    if plan is None:
+        raise RuntimeError('장표 시각을 맞추지 못했습니다')
+    return plan
+
+
 def resolve_highlights(args, transcript, timed, cuts, edited_duration):
     """Cards for this render. A saved file is reused; a model failure draws none.
 
@@ -1548,9 +1634,12 @@ def main(argv=None):
     parser.add_argument('--tighten-isolation', type=float, default=None,
                         help=f'--tighten-ambiguous에서 앞뒤 말과의 간격이 이 초 미만이면 본말로 봅니다 '
                              f'(기본 {tighten.DEFAULT_ISOLATION}, SCRIPTER_TIGHTEN_ISOLATION)')
+    parser.add_argument('--no-slides', action='store_true',
+                        help='장표 대신 전사 자막을 그립니다. 기본은 장표. '
+                             '환경 변수 SCRIPTER_SLIDES=0')
     parser.add_argument('--no-highlights', action='store_true',
-                        help='말한 핵심 문장을 화면 하단에 띄우지 않습니다. '
-                             '기본은 켜짐. 환경 변수 SCRIPTER_HIGHLIGHTS=0')
+                        help='핵심 문장을 띄우지 않습니다. 장표가 켜져 있으면 전체 화면, '
+                             '자막이면 화면 하단입니다. 기본은 켜짐. 환경 변수 SCRIPTER_HIGHLIGHTS=0')
     parser.add_argument('--classic-chapters', action='store_true',
                         help='유튜브 챕터를 주제 전환 지점(이전 방식)으로 만듭니다. '
                              '기본은 본론의 주장·정의·숫자입니다. 환경 변수 SCRIPTER_CONTENT_CHAPTERS=0')
@@ -1601,6 +1690,7 @@ def main(argv=None):
                         '빈 값이면 받지 않고 저장된 파일만 사용')
     args = parser.parse_args(argv)
     highlights.apply_feature_args(args, os.environ)
+    slides.apply_feature_args(args, os.environ)
     if args.density and args.no_density:
         parser.error('--density와 --no-density는 함께 쓸 수 없습니다.')
     if args.density_resend and not args.density_send:
@@ -1771,6 +1861,9 @@ def main(argv=None):
     cards = []
     if args.highlights and not args.no_video and not args.chapters:
         cards = resolve_highlights(args, text, source_timed, args.tighten_cuts, duration)
+    plan = None
+    if getattr(args, 'slides', False) and not args.no_video and not args.chapters:
+        plan = resolve_slides(args, text, source_timed, args.tighten_cuts, duration, cards)
     if args.no_video:
         write_density_report(args, recording_stream, recording_duration)
         print(f'전사문 완료: {transcript.resolve()}, {document.resolve()}')
@@ -1780,15 +1873,29 @@ def main(argv=None):
                           cuts=args.tighten_cuts, content=args.content_chapters)
         write_density_report(args, recording_stream, recording_duration)
         return
+    def paint(audio_path, seek):
+        if plan is not None:
+            try:
+                print(progress('렌더링', 0, duration), flush=True)
+                render_slides(audio_path, args.output, plan, duration, args, seek=seek)
+                print(progress('렌더링 완료', duration, duration), flush=True)
+                return
+            except Exception as error:
+                print(f'장표: 화면을 만들지 못했습니다. 자막으로 진행합니다: {_clip_error(error)}', flush=True)
+        render_kwargs = {'key_cards': cards}
+        if seek is not None:
+            render_kwargs['seek'] = seek
+        render(audio_path, args.output, stream, duration, args, **render_kwargs)
+
     if tight_ranges:
         tight_audio = args.output.with_suffix('.tighten.flac')
         try:
             tighten.assemble_audio(args.audio, tight_audio, tight_ranges, args.start, args.tighten_config.fade)
-            render(tight_audio, args.output, stream, duration, args, seek=0, key_cards=cards)
+            paint(tight_audio, 0)
         finally:
             tight_audio.unlink(missing_ok=True)
     else:
-        render(args.audio, args.output, stream, duration, args, key_cards=cards)
+        paint(args.audio, None)
     if args.youtube:
         try:
             generate_youtube(text, args.output, args.youtube_model, args.youtube_image_model,

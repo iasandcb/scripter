@@ -121,6 +121,11 @@ def heartbeat_interval(progress_seconds, lease_seconds):
 
 def interpret_progress(line, message, percent):
     """Map a pipeline log line onto a lease progress report."""
+    if line.startswith('장표'):
+        head = line.split('(', 1)[0].strip()
+        if len(head) > 80:
+            head = '장표 만드는 중'
+        return head, max(percent, 52)
     if line.startswith('내용 밀도'):
         return '내용 밀도 리포트 작성 중', max(percent, 86)
     if line.startswith('핵심 문장'):
@@ -403,8 +408,10 @@ def pipeline_command(audio, output, options):
     if getattr(options, 'density', False):
         command.append('--density')
         command += ['--density-model', getattr(options, 'density_model', None) or options.youtube_model]
-    # Highlights and content chapters default on inside the child. Only an
-    # opt-out has to be passed through; SCRIPTER_HIGHLIGHTS=0 is inherited.
+    # Slides, highlights, and content chapters default on inside the child.
+    # Only an opt-out has to be passed through; SCRIPTER_SLIDES=0 is inherited.
+    if getattr(options, 'no_slides', False):
+        command.append('--no-slides')
     if getattr(options, 'no_highlights', False):
         command.append('--no-highlights')
     if getattr(options, 'classic_chapters', False):

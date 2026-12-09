@@ -115,7 +115,8 @@ class YoutubeTests(unittest.TestCase):
             transcript = Path(folder) / 'words.json'
             transcript.write_text(json.dumps(words))
             with patch('sys.argv', ['scripter.py', '-i', str(audio), '--transcript',
-                       str(transcript), '--start', '2', '--end', '4', '--youtube', '--no-tighten']), \
+                       str(transcript), '--start', '2', '--end', '4', '--youtube', '--no-tighten',
+                       '--no-slides']), \
                  patch.dict('os.environ', {'OPENAI_API_KEY': 'test'}), \
                  patch('scripter.shutil.which', return_value='tool'), \
                  patch('scripter.Path.is_file', lambda path: path.name != 'spoken-math.csv'), \
@@ -131,7 +132,7 @@ class YoutubeTests(unittest.TestCase):
 
 class StageTests(unittest.TestCase):
     def run_main(self, argv, folder, total=10, mlx=False):
-        with patch('sys.argv', ['scripter.py', '--no-tighten', *argv]), \
+        with patch('sys.argv', ['scripter.py', '--no-tighten', '--no-slides', *argv]), \
              patch.dict('os.environ', {'OPENAI_API_KEY': 'test'}), \
              patch('scripter.shutil.which', return_value='tool'), \
              patch('scripter.fetch_spoken_math', return_value=None), \
@@ -587,7 +588,7 @@ class CorrectionCliTests(unittest.TestCase):
     def stage(self, argv, words=None):
         transcribe = MagicMock(return_value=words or [{'text': '안녕하세요', 'start': 1, 'end': 2}])
         stdout = io.StringIO()
-        with patch('sys.argv', ['scripter.py', '--no-tighten', *argv]), \
+        with patch('sys.argv', ['scripter.py', '--no-tighten', '--no-slides', *argv]), \
              patch.dict('os.environ', {'OPENAI_API_KEY': 'test'}), \
              patch('scripter.shutil.which', return_value='tool'), \
              patch('scripter.fetch_spoken_math', return_value=None), \
@@ -676,7 +677,7 @@ class CorrectionCliTests(unittest.TestCase):
             glossary.write_text('마크벡터\n', encoding='utf-8')
             def capture_run(argv):
                 mock = MagicMock(return_value=[{'text': '안녕하세요', 'start': 1, 'end': 2}])
-                with patch('sys.argv', ['scripter.py', '--no-tighten', *argv]), \
+                with patch('sys.argv', ['scripter.py', '--no-tighten', '--no-slides', *argv]), \
                      patch.dict('os.environ', {'OPENAI_API_KEY': 'test'}), \
                      patch('scripter.shutil.which', return_value='tool'), \
                      patch('scripter.fetch_spoken_math', return_value=None), \
