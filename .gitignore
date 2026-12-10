@@ -8,4 +8,5 @@ __pycache__/
 client_secret*.json
 *.youtube-upload.json
 *.density-sent.json
+*.captions-sent.json
 node_modules/

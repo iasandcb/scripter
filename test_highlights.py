@@ -300,7 +300,7 @@ class CliTests(unittest.TestCase):
             transcript = output.with_suffix('.words.json')
             transcript.write_text(json.dumps(words), encoding='utf-8')
             argv = ['-i', str(audio), '-o', str(output), '--transcript', str(transcript),
-                    '--no-tighten', '--spoken-math-url', '']
+                    '--no-tighten', '--no-slides', '--spoken-math-url', '']
 
             def run(extra=(), env=None):
                 with patch('sys.argv', ['scripter.py', *argv, *extra]), \
@@ -353,7 +353,7 @@ class CliTests(unittest.TestCase):
             output.with_suffix('.words.json').write_text(json.dumps(words), encoding='utf-8')
             with patch('sys.argv', ['scripter.py', '-i', str(audio), '-o', str(output),
                                      '--transcript', str(output.with_suffix('.words.json')),
-                                     '--no-tighten', '--spoken-math-url', '']), \
+                                     '--no-tighten', '--no-slides', '--spoken-math-url', '']), \
                  patch.dict('os.environ', {'OPENAI_API_KEY': 'test'}), \
                  patch('scripter.shutil.which', return_value='tool'), \
                  patch('scripter.fetch_spoken_math', return_value=None), \
@@ -368,7 +368,7 @@ class CliTests(unittest.TestCase):
             render.reset_mock()
             with patch('sys.argv', ['scripter.py', '-i', str(audio), '-o', str(output),
                                      '--transcript', str(output.with_suffix('.words.json')),
-                                     '--no-tighten', '--spoken-math-url', '']), \
+                                     '--no-tighten', '--no-slides', '--spoken-math-url', '']), \
                  patch.dict('os.environ', {'OPENAI_API_KEY': ''}), \
                  patch('scripter.shutil.which', return_value='tool'), \
                  patch('scripter.fetch_spoken_math', return_value=None), \

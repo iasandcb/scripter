@@ -192,11 +192,17 @@ class PipelineCommandTests(unittest.TestCase):
         self.assertEqual(tightened[tightened.index('--tighten-extra') + 1], '아,자')
         self.assertNotIn('안녕하세요', ' '.join(tightened))
         self.assertNotIn('--no-highlights', command)
+        self.assertNotIn('--no-slides', command)
+        self.assertNotIn('--no-captions-upload', command)
         self.assertNotIn('--classic-chapters', command)
         options.no_highlights = True
+        options.no_slides = True
+        options.no_captions_upload = True
         options.classic_chapters = True
         opted = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
         self.assertIn('--no-highlights', opted)
+        self.assertIn('--no-slides', opted)
+        self.assertIn('--no-captions-upload', opted)
         self.assertIn('--classic-chapters', opted)
 
     def test_progress_mapping_and_names(self):
@@ -210,6 +216,12 @@ class PipelineCommandTests(unittest.TestCase):
                          ('무음·추임새 정리 중', 44))
         self.assertEqual(interpret_progress('핵심 문장 고르는 중...', '무음·추임새 정리 중', 44)[0],
                          '핵심 문장 고르는 중')
+        self.assertEqual(interpret_progress('장표: 6장 (video.slides.json)', '핵심 문장 고르는 중', 48),
+                         ('장표: 6장', 52))
+        self.assertEqual(interpret_progress('자막 업로드: 12개 큐', '유튜브 업로드 중', 90),
+                         ('자막 업로드: 12개 큐', 94))
+        self.assertEqual(interpret_progress('장표 만드는 중...', '핵심 문장 고르는 중', 48)[0],
+                         '장표 만드는 중...')
         self.assertEqual(audio_extension('audio/mpeg; codecs=mp3'), '.mp3')
         self.assertEqual(audio_extension(None, 'attachment; filename="talk.wav"'), '.wav')
         self.assertEqual(safe_component('job/1'), 'job_1')
@@ -491,7 +503,7 @@ class CliTests(unittest.TestCase):
             transcript = output.with_suffix('.words.json')
             transcript.write_text(json.dumps(words), encoding='utf-8')
             argv = ['-i', str(audio), '-o', str(output), '--transcript', str(transcript), '--youtube',
-                    '--allow-missing-thumbnail', '--no-tighten']
+                    '--allow-missing-thumbnail', '--no-tighten', '--no-slides']
             with patch.dict(os.environ, {'OPENAI_API_KEY': 'test'}), \
                  patch('scripter.shutil.which', return_value='tool'), \
                  patch('scripter.fetch_spoken_math', return_value=None), \
@@ -510,7 +522,7 @@ class CliTests(unittest.TestCase):
                  patch('scripter.generate_youtube', side_effect=boom), \
                  self.assertRaises(RuntimeError):
                 main(['-i', str(audio), '-o', str(output), '--transcript', str(transcript), '--youtube',
-                      '--no-tighten'])
+                      '--no-tighten', '--no-slides'])
 
 
 if __name__ == '__main__':

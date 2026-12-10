@@ -198,7 +198,7 @@ class AudioFilterTests(unittest.TestCase):
 
 class CliTests(unittest.TestCase):
     def run_main(self, argv, total=10):
-        with patch('sys.argv', ['scripter.py', *argv]), \
+        with patch('sys.argv', ['scripter.py', '--no-slides', *argv]), \
              patch.dict('os.environ', {'OPENAI_API_KEY': 'test'}, clear=False), \
              patch('scripter.shutil.which', return_value='tool'), \
              patch('scripter.fetch_spoken_math', return_value=None), \
@@ -241,7 +241,8 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             audio, output = Path(folder) / 'talk.m4a', Path(folder) / 'talk.mp4'
             with patch('sys.stdout', new_callable=__import__('io').StringIO) as printed:
-                with patch('sys.argv', ['scripter.py', '-i', str(audio), '-o', str(output), '--tighten']), \
+                with patch('sys.argv', ['scripter.py', '-i', str(audio), '-o', str(output),
+                                         '--tighten', '--no-slides']), \
                      patch.dict('os.environ', {'OPENAI_API_KEY': 'test'}, clear=False), \
                      patch('scripter.shutil.which', return_value='tool'), \
                      patch('scripter.fetch_spoken_math', return_value=None), \
