@@ -15,6 +15,7 @@ from typing import NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from dotenv import load_dotenv
+import captions
 import highlights
 import slides
 import tighten
@@ -1405,6 +1406,16 @@ def resolve_highlights(args, transcript, timed, cuts, edited_duration):
     return cards
 
 
+def save_srt(output, stream, cuts, duration):
+    """Write the Korean caption file. A failure here does not stop the video."""
+    try:
+        words = captions.words_from_tokens(stream_tokens(stream))
+        path, count = captions.write_srt(output.with_suffix('.srt'), words, cuts, duration)
+        print(f'자막 파일: {count}개 큐 ({path.name})', flush=True)
+    except Exception as error:
+        print(f'자막 파일을 만들지 못했습니다. 계속합니다: {_clip_error(error)}', flush=True)
+
+
 def write_density_report(args, stream, duration):
     """Best-effort content-density report. Never stops the video or the upload.
 
@@ -1473,6 +1484,74 @@ def prepare_density_files(args, output):
         print(f'내용 밀도 리포트: {path.resolve()}', flush=True)
     except Exception as error:
         print(f'내용 밀도 리포트를 만들지 못했습니다. 업로드는 계속합니다: {error}', flush=True)
+
+
+def send_captions(args, output, result, resend=None):
+    """After a private upload. Logs and returns; a caption failure is not an upload failure."""
+    if not getattr(args, 'captions_upload', True) and not getattr(args, 'captions_send', False):
+        return {'status': 'skipped', 'detail': 'disabled'}
+    privacy = getattr(args, 'privacy', 'private')
+    record = result or {}
+    if record.get('privacy'):
+        privacy = record['privacy']
+    return captions.deliver_captions(
+        output, youtube_video_id=record.get('youtube_video_id'), privacy=privacy,
+        resend=args.captions_resend if resend is None else resend,
+        client_secret=args.client_secret, token_file=args.token_file)
+
+
+def run_captions_cli(args, parser):
+    """Upload an existing .srt for a video that is already on YouTube. Does not render."""
+    output = args.output
+    if output is None and (args.input or args.audio):
+        output = Path('files') / (Path(args.input or args.audio).stem + '.mp4')
+        args.output = output
+    if output is None:
+        parser.error('-o로 자막을 붙일 영상 경로를 지정하세요.')
+    if not output.with_suffix('.srt').is_file():
+        try:
+            _rebuild_srt(output)
+        except Exception as error:
+            print(f'자막 파일을 만들지 못했습니다. 계속합니다: {_clip_error(error)}', flush=True)
+    record = _upload_record(output)
+    video_id = record.get('youtube_video_id')
+    if not video_id:
+        print(f'유튜브 영상 id가 없습니다: {output.with_suffix(".youtube-upload.json")}', flush=True)
+        return
+    result = dict(record)
+    if record.get('privacy'):
+        result['privacy'] = record['privacy']
+    send_captions(args, output, result)
+
+
+def _rebuild_srt(output):
+    """Best-effort SRT from `.words.json`, `.txt`, and an applied `.tighten.json`."""
+    words_path = output.with_suffix('.words.json')
+    if not words_path.is_file():
+        raise RuntimeError(f'단어 시각이 없습니다: {words_path.name}')
+    words = json.loads(words_path.read_text(encoding='utf-8'))
+    if not isinstance(words, list) or not words:
+        raise RuntimeError(f'단어 시각이 비어 있습니다: {words_path.name}')
+    text_path = output.with_suffix('.txt')
+    text = text_path.read_text(encoding='utf-8') if text_path.is_file() else ''
+    stream = typing_stream(words)
+    if text.strip():
+        stream = edit_stream(stream, text)
+    duration = max(float(word['end']) for word in words)
+    cuts = []
+    report = output.with_suffix('.tighten.json')
+    if report.is_file():
+        data = json.loads(report.read_text(encoding='utf-8'))
+        if isinstance(data, dict) and data.get('applied'):
+            # Stored cut times are source-audio seconds, the same clock as `.words.json`.
+            for item in data.get('cuts') or []:
+                if not isinstance(item, dict):
+                    continue
+                cuts.append(tighten.Cut(float(item['start']), float(item['end']), str(item.get('reason') or '')))
+            edited = data.get('edited_duration')
+            if edited:
+                duration = float(edited)
+    save_srt(output, stream, cuts, duration)
 
 
 def send_density_mail(args, output, result, resend=None):
@@ -1551,6 +1630,8 @@ def run_service(args, parser):
                                               token_file=args.token_file, category=args.category, tags=args.tags)
         if args.density or args.density_send:
             send_density_mail(args, output, result)
+        if getattr(args, 'captions_upload', True) or getattr(args, 'captions_send', False):
+            send_captions(args, output, result)
         return
     worker.serve(args)
 
@@ -1637,6 +1718,14 @@ def main(argv=None):
     parser.add_argument('--no-slides', action='store_true',
                         help='장표 대신 전사 자막을 그립니다. 기본은 장표. '
                              '환경 변수 SCRIPTER_SLIDES=0')
+    parser.add_argument('--no-captions-upload', action='store_true',
+                        help='비공개 업로드 뒤에 한국어 SRT 자막을 올리지 않습니다. '
+                             '파일은 그대로 둡니다. 기본은 올림. 환경 변수 SCRIPTER_CAPTIONS_UPLOAD=0')
+    parser.add_argument('--captions-send', action='store_true',
+                        help='이미 올린 비공개 영상에 출력 경로의 .srt를 올립니다. '
+                             '같은 영상에는 한 번만 올립니다. 실패해도 영상을 지우지 않습니다.')
+    parser.add_argument('--captions-resend', action='store_true',
+                        help='--captions-send와 함께: 이미 올린 자막도 한 번 더 올립니다.')
     parser.add_argument('--no-highlights', action='store_true',
                         help='핵심 문장을 띄우지 않습니다. 장표가 켜져 있으면 전체 화면, '
                              '자막이면 화면 하단입니다. 기본은 켜짐. 환경 변수 SCRIPTER_HIGHLIGHTS=0')
@@ -1691,10 +1780,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     highlights.apply_feature_args(args, os.environ)
     slides.apply_feature_args(args, os.environ)
+    captions.apply_feature_args(args, os.environ)
     if args.density and args.no_density:
         parser.error('--density와 --no-density는 함께 쓸 수 없습니다.')
     if args.density_resend and not args.density_send:
         parser.error('--density-resend는 --density-send와 함께 쓰세요.')
+    if args.captions_resend and not args.captions_send:
+        parser.error('--captions-resend는 --captions-send와 함께 쓰세요.')
     if args.density_captions is not None and not args.density_only:
         parser.error('--density-captions는 --density-only와 함께 쓰세요.')
     if args.thumbnail and args.density:
@@ -1708,8 +1800,13 @@ def main(argv=None):
             youtube_upload.validate_override(args.category, args.tags)
         except RuntimeError as error:
             parser.error(str(error))
-    if args.density_only or (args.density_send and not args.upload and not args.worker and not args.youtube_auth):
-        run_density_cli(args, parser)
+    side_only = ((args.density_send or args.captions_send)
+                 and not args.upload and not args.worker and not args.youtube_auth)
+    if args.density_only or side_only:
+        if args.captions_send:
+            run_captions_cli(args, parser)
+        if args.density_only or args.density_send:
+            run_density_cli(args, parser)
         return
     if args.youtube_auth or args.upload or args.worker:
         run_service(args, parser)
@@ -1858,6 +1955,7 @@ def main(argv=None):
     recording_stream, recording_duration = stream, duration
     stream, duration, tight_ranges = plan_tighten(args, words, stream, duration, end)
     source_timed = timed_text(recording_stream)
+    save_srt(args.output, recording_stream, args.tighten_cuts, duration)
     cards = []
     if args.highlights and not args.no_video and not args.chapters:
         cards = resolve_highlights(args, text, source_timed, args.tighten_cuts, duration)

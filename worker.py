@@ -121,6 +121,8 @@ def heartbeat_interval(progress_seconds, lease_seconds):
 
 def interpret_progress(line, message, percent):
     """Map a pipeline log line onto a lease progress report."""
+    if line.startswith('자막 업로드'):
+        return line.split('(', 1)[0].strip(), max(percent, 94)
     if line.startswith('장표'):
         head = line.split('(', 1)[0].strip()
         if len(head) > 80:
@@ -412,6 +414,8 @@ def pipeline_command(audio, output, options):
     # Only an opt-out has to be passed through; SCRIPTER_SLIDES=0 is inherited.
     if getattr(options, 'no_slides', False):
         command.append('--no-slides')
+    if getattr(options, 'no_captions_upload', False):
+        command.append('--no-captions-upload')
     if getattr(options, 'no_highlights', False):
         command.append('--no-highlights')
     if getattr(options, 'classic_chapters', False):
@@ -553,7 +557,7 @@ def iter_states(root):
             yield path, data
 
 
-def retry_pending(client, root, sleep, attempts, log, deliver=None):
+def retry_pending(client, root, sleep, attempts, log, deliver=None, options=None):
     for path, state in iter_states(root):
         if state.get('phase') != 'uploaded' or not state.get('youtube_video_id') or not state.get('claim_token'):
             continue
@@ -561,6 +565,7 @@ def retry_pending(client, root, sleep, attempts, log, deliver=None):
         log(f'완료 보고를 다시 시도합니다: {job["id"]} {state["youtube_video_id"]}')
         if state.get('output'):
             _deliver_density(state['output'], state, deliver, log)
+            _deliver_captions(state['output'], state, options, log)
         try:
             acknowledge(client, job, state, path, sleep, attempts, log)
         except LeaseLost as error:
@@ -582,6 +587,26 @@ def _deliver_density(output, state, deliver, log):
         })
     except Exception as error:
         log(f'내용 밀도 메일을 보내지 못했습니다. 업로드는 유지합니다: {error}')
+
+
+def _deliver_captions(output, state, options, log):
+    """Upload the SRT once. A failure here must not fail the upload."""
+    if not state.get('youtube_video_id'):
+        return
+    enabled = True
+    if options is not None:
+        enabled = bool(getattr(options, 'captions_upload', True))
+    if not enabled:
+        return
+    try:
+        import captions
+        captions.deliver_captions(
+            output, youtube_video_id=state.get('youtube_video_id'), privacy='private',
+            client_secret=getattr(options, 'client_secret', None) if options is not None else None,
+            token_file=getattr(options, 'token_file', None) if options is not None else None,
+            log=log)
+    except Exception as error:
+        log(f'자막을 올리지 못했습니다. 영상은 유지합니다: {error}')
 
 
 def process_job(client, job, root, options, pipeline, upload, log, sleep, progress_interval, complete_attempts,
@@ -608,6 +633,7 @@ def process_job(client, job, root, options, pipeline, upload, log, sleep, progre
     state['output'] = str(output)
     if state.get('phase') == 'completed' and state.get('youtube_video_id'):
         _deliver_density(output, state, deliver, log)
+        _deliver_captions(output, state, options, log)
         acknowledge(client, job, state, path, sleep, complete_attempts, log)
         return state
     if state.get('youtube_video_id'):
@@ -615,6 +641,7 @@ def process_job(client, job, root, options, pipeline, upload, log, sleep, progre
         state['phase'] = 'uploaded'
         save_state(path, state)
         _deliver_density(output, state, deliver, log)
+        _deliver_captions(output, state, options, log)
         acknowledge(client, job, state, path, sleep, complete_attempts, log)
         return state
     if not audio.is_file() or audio.stat().st_size <= 0:
@@ -662,6 +689,7 @@ def process_job(client, job, root, options, pipeline, upload, log, sleep, progre
     if result.get('thumbnail') is False:
         log('썸네일은 올리지 못했습니다. 영상은 비공개로 올라가 있어 작업을 완료로 보고합니다.')
     _deliver_density(output, state, deliver, log)
+    _deliver_captions(output, state, options, log)
     acknowledge(client, job, state, path, sleep, complete_attempts, log)
     return state
 
@@ -680,7 +708,7 @@ def run_loop(client, root, options, poll_seconds, progress_interval, once=False,
         RuntimeError('upload가 연결되지 않았습니다.')))
     stop = stop or threading.Event()
     while not stop.is_set():
-        retry_pending(client, root, sleep, complete_attempts, log, deliver=deliver)
+        retry_pending(client, root, sleep, complete_attempts, log, deliver=deliver, options=options)
         if stop.is_set():
             return
         if not credentials_ready():
@@ -937,6 +965,7 @@ def validate_worker_args(args, parser):
         ('--no-video', args.no_video), ('--resume', args.resume),
         ('--thumbnail', args.thumbnail), ('--chapters', args.chapters),
         ('--density-only', args.density_only), ('--density-send', args.density_send),
+        ('--captions-send', args.captions_send),
         ('--transcript', args.transcript is not None),
     ):
         if active:

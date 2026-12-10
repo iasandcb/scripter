@@ -193,13 +193,16 @@ class PipelineCommandTests(unittest.TestCase):
         self.assertNotIn('안녕하세요', ' '.join(tightened))
         self.assertNotIn('--no-highlights', command)
         self.assertNotIn('--no-slides', command)
+        self.assertNotIn('--no-captions-upload', command)
         self.assertNotIn('--classic-chapters', command)
         options.no_highlights = True
         options.no_slides = True
+        options.no_captions_upload = True
         options.classic_chapters = True
         opted = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
         self.assertIn('--no-highlights', opted)
         self.assertIn('--no-slides', opted)
+        self.assertIn('--no-captions-upload', opted)
         self.assertIn('--classic-chapters', opted)
 
     def test_progress_mapping_and_names(self):
@@ -215,6 +218,8 @@ class PipelineCommandTests(unittest.TestCase):
                          '핵심 문장 고르는 중')
         self.assertEqual(interpret_progress('장표: 6장 (video.slides.json)', '핵심 문장 고르는 중', 48),
                          ('장표: 6장', 52))
+        self.assertEqual(interpret_progress('자막 업로드: 12개 큐', '유튜브 업로드 중', 90),
+                         ('자막 업로드: 12개 큐', 94))
         self.assertEqual(interpret_progress('장표 만드는 중...', '핵심 문장 고르는 중', 48)[0],
                          '장표 만드는 중...')
         self.assertEqual(audio_extension('audio/mpeg; codecs=mp3'), '.mp3')
