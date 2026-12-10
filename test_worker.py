@@ -16,7 +16,7 @@ from worker import (
     install_launch_agent, interpret_progress, keep_awake, pipeline_command, process_job,
     render_launch_agent, run_loop, safe_component, terminate_group, uninstall_launch_agent,
 )
-from scripter import main
+from scripter import DEFAULT_THUMBNAIL_PERSON, main
 
 
 class API(BaseHTTPRequestHandler):
@@ -162,6 +162,14 @@ class PipelineCommandTests(unittest.TestCase):
         self.assertIn('--correct', command)
         self.assertIn('--youtube', command)
         self.assertIn('--allow-missing-thumbnail', command)
+        self.assertEqual(command[command.index('--thumbnail-person') + 1], DEFAULT_THUMBNAIL_PERSON)
+        options.thumbnail_person = '다른 진행자'
+        custom = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
+        self.assertEqual(custom[custom.index('--thumbnail-person') + 1], '다른 진행자')
+        options.thumbnail_person = ''
+        cleared = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
+        self.assertEqual(cleared[cleared.index('--thumbnail-person') + 1], '')
+        options.thumbnail_person = None
         self.assertIn('--engine', command)
         self.assertIn('--tighten', command)
         self.assertNotIn('--no-tighten', command)
@@ -462,10 +470,22 @@ class CliTests(unittest.TestCase):
             main(['--worker', '--lease-seconds', '10'])
         with patch('worker.serve') as serve, \
              patch.dict(os.environ, {'WORKER_TOKEN': 'token', 'OPENAI_API_KEY': 'key'}):
+            os.environ.pop('SCRIPTER_THUMBNAIL_PERSON', None)
             main(['--worker', '--once'])
         serve.assert_called_once()
         self.assertTrue(serve.call_args.args[0].once)
         self.assertTrue(serve.call_args.args[0].tighten)
+        self.assertEqual(serve.call_args.args[0].thumbnail_person, DEFAULT_THUMBNAIL_PERSON)
+        with patch('worker.serve') as serve, \
+             patch.dict(os.environ, {'WORKER_TOKEN': 'token', 'OPENAI_API_KEY': 'key',
+                                     'SCRIPTER_THUMBNAIL_PERSON': '환경 진행자'}):
+            main(['--worker', '--once', '--thumbnail-person', '플래그 진행자'])
+        self.assertEqual(serve.call_args.args[0].thumbnail_person, '플래그 진행자')
+        with patch('worker.serve') as serve, \
+             patch.dict(os.environ, {'WORKER_TOKEN': 'token', 'OPENAI_API_KEY': 'key',
+                                     'SCRIPTER_THUMBNAIL_PERSON': ''}):
+            main(['--worker', '--once'])
+        self.assertEqual(serve.call_args.args[0].thumbnail_person, '')
         with patch('worker.serve') as serve, \
              patch.dict(os.environ, {'WORKER_TOKEN': 'token', 'OPENAI_API_KEY': 'key', 'SCRIPTER_TIGHTEN': '0'}):
             main(['--worker', '--once'])

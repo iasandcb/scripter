@@ -267,6 +267,8 @@ uv run scripter.py -i files/20261007.m4a --duration 02:00 --youtube
 
 기본적으로 제목·설명은 `gpt-6-luna`, 썸네일은 `gpt-image-2.6-flare`로 생성합니다. `--youtube-model`, `--youtube-image-model`로 각각 변경할 수 있습니다. 이미지 모델은 GPT Image API의 `1536x1024` PNG 생성을 지원해야 합니다.
 
+썸네일에 사람이 들어가면 그 사람은 기본적으로 **단정한 진행자 스타일의 20대 중반 한국 여성**입니다. 영상마다 같은 설명(어깨까지 오는 검은 생머리, 밝은 단색 블라우스, 자연스러운 표정, 단정한 상반신)을 붙여 같은 사람처럼 보이게 합니다. 선정적 표현, 실존 인물, 유명인 닮은꼴은 넣지 않습니다. 장면과 짧고 큰 제목 문구는 지금까지처럼 전사 주제에 맞습니다. 사람이 필요 없는 구도면 인물을 추가하지 않습니다. 바꾸려면 `--thumbnail-person '설명'` 또는 환경 변수 `SCRIPTER_THUMBNAIL_PERSON`입니다. 빈 문자열이면 인물 제약을 끕니다. 워커는 정한 값을 `--thumbnail-person`으로 넘깁니다.
+
 예를 들어 입력이 `files/20261007.m4a`이면 다음 결과가 저장됩니다.
 
 - `files/20261007.mp4`, `.txt`, `.words.json`: 영상과 전사문.
@@ -285,12 +287,20 @@ uv run scripter.py -i files/20261007.m4a --duration 02:00 --youtube
 uv run scripter.py --chapters
 ```
 
-썸네일이 마음에 들지 않으면 `.thumbnail-prompt.txt`를 고친 뒤 `--thumbnail`로 썸네일만 다시 만드세요. 음성 인식, 영상, 제목·설명은 다시 만들지 않으며, 고친 지시는 `.youtube.json`의 `thumbnail_prompt`에도 반영됩니다. 이미지 API 요금만 발생하고 `.thumbnail.png`는 덮어씁니다.
+썸네일이 마음에 들지 않으면 `.thumbnail-prompt.txt`를 고친 뒤 `--thumbnail`로 썸네일만 다시 만드세요. 그 파일이 없으면 `.youtube.json`의 `thumbnail_prompt`를 씁니다. 음성 인식, 영상, 제목·설명은 다시 만들지 않습니다. 장면과 제목 문구는 그대로 두고, `등장 인물:` 줄만 현재 `--thumbnail-person`으로 바꿉니다. 고친 지시는 `.youtube.json`의 `thumbnail_prompt`와 `.thumbnail-prompt.txt`에 반영됩니다. 이미지 API 요금만 발생하고 `.thumbnail.png`는 덮어씁니다. `.mp4`가 없어도 `-o`가 가리키는 줄기 이름만 있으면 됩니다.
 
 ```sh
 uv run scripter.py --thumbnail
 uv run scripter.py -i files/20261007.m4a --thumbnail --youtube-image-model gpt-image-2.6-flare
 ```
+
+이미 올라간 영상의 썸네일만 다시 만들어 바꾸려면 `--set-uploaded-thumbnail`을 붙입니다. 영상을 다시 렌더하지 않고, `videos.insert`로 다시 올리지도 않습니다. 유튜브에는 `thumbnails.set`만 호출합니다. 영상 id는 같은 줄기의 `.youtube-upload.json`에 있는 `youtube_video_id`입니다. 워커가 남긴 폴더(`video.txt`, `video.words.json`, `video.youtube.json`, `video.youtube-upload.json`)에서는 다음 명령입니다. `<작업 id>`는 `files/worker/` 아래 폴더 이름입니다. `.mp4`가 없어도 됩니다.
+
+```sh
+uv run scripter.py -o files/worker/<작업 id>/video.mp4 --thumbnail --set-uploaded-thumbnail
+```
+
+장면 문장에 다른 사람이 적혀 있으면 그 문장을 지운 뒤 같은 명령을 다시 실행하세요. `등장 인물:` 줄이 그 묘사보다 우선하라고 적지만, 문장에 남은 다른 인물은 이미지 모델이 헷갈릴 수 있습니다. 채널 인증이 없어 `thumbnails.set`이 거절되면 이전 썸네일과 영상은 그대로 두고 명령은 실패합니다. 토큰은 미리 `uv run scripter.py --youtube-auth`로 받아 둡니다.
 
 선택한 구간의 전사문 전체에서 자료를 생성합니다. 썸네일 요청에 실패해도 영상·전사문·제목·설명은 보존합니다. 생성된 내용은 확인 후 사용하세요. 만든 영상을 올리는 방법은 아래 "유튜브에 올리기"를 보세요. `--allow-missing-thumbnail`을 붙이면 썸네일 생성만 실패해도 그대로 끝납니다(워커가 이 옵션을 켭니다).
 
@@ -440,7 +450,7 @@ yt-dlp가 없으면 `brew install yt-dlp`. `--via-ssh`를 쓸 때만 이쪽에 f
 
 mark-vector는 맥을 호출하지 않습니다. 이 맥이 `https://markvector.fly.dev`의 큐를 가져갑니다(다른 주소는 `WORKER_BASE_URL`). 인증은 `WORKER_TOKEN`입니다.
 
-워커는 작업을 하나 빌려(`lease`, 기본 1시간) 음성을 받고, 용어집과 `--correct`, 영상, `--youtube` 자료(제목·설명·챕터·썸네일)를 만든 뒤 비공개로 올립니다. 장표, 핵심 문장, 본론 기준 챕터는 기본으로 만듭니다. 장표를 끄고 화면에 자막을 구우려면 `--no-slides` 또는 `SCRIPTER_SLIDES=0`. 한국어 SRT를 유튜브에 올리지 않으려면 `--no-captions-upload` 또는 `SCRIPTER_CAPTIONS_UPLOAD=0`. 워커 로그에는 `자막 업로드: N개 큐`가 남습니다. 핵심 문장만 끄려면 `--no-highlights`, `SCRIPTER_HIGHLIGHTS=0`. 챕터만 이전 방식으로 하려면 `--classic-chapters` 또는 `SCRIPTER_CONTENT_CHAPTERS=0`. 어느 쪽이 실패해도 영상은 계속 만듭니다. 장표가 실패하면 자막으로 만듭니다. 워커 로그에는 `장표: N장`이 남습니다. 긴 쉼·추임새·웃음은 기본으로 뺍니다. 빼지 않으려면 `.env`에 `SCRIPTER_TIGHTEN=0`을 넣거나 `--no-tighten`을 붙입니다. 기준은 위 "쉼·추임새·웃음 자르기"와 같고, 워커 로그에는 `타이트닝: N곳, T초 제거` 한 줄만 남습니다. `DENSITY_REPORT=1`(또는 `--density`)이면 교정된 전사로 내용 밀도 리포트를 만들고, 비공개 업로드가 끝난 뒤 `DENSITY_REPORT_TO`로 그 리포트와 영상 주소를 메일로 보냅니다. 리포트의 자를 시각은 타이트닝이 적용된 최종 영상 기준입니다. 리포트나 메일이 실패해도 업로드와 완료 보고는 계속됩니다. 카테고리와 태그는 그때의 제목·설명·교정된 전사문으로 채웁니다. 끝난 뒤 영상 id, 주소, 교정된 전사문(`.txt`)을 큐에 보고합니다. 오래 걸리는 렌더 중에는 약 2분마다 진행을 보내 임대를 갱신합니다. Apple Silicon에서는 평소와 같이 mlx `large-v3`를 씁니다.
+워커는 작업을 하나 빌려(`lease`, 기본 1시간) 음성을 받고, 용어집과 `--correct`, 영상, `--youtube` 자료(제목·설명·챕터·썸네일)를 만든 뒤 비공개로 올립니다. 썸네일 인물은 `--thumbnail-person`으로 넘깁니다. 기본은 단정한 젊은 한국 여성 진행자이고, `.env`의 `SCRIPTER_THUMBNAIL_PERSON`으로 바꿉니다. 장표, 핵심 문장, 본론 기준 챕터는 기본으로 만듭니다. 장표를 끄고 화면에 자막을 구우려면 `--no-slides` 또는 `SCRIPTER_SLIDES=0`. 한국어 SRT를 유튜브에 올리지 않으려면 `--no-captions-upload` 또는 `SCRIPTER_CAPTIONS_UPLOAD=0`. 워커 로그에는 `자막 업로드: N개 큐`가 남습니다. 핵심 문장만 끄려면 `--no-highlights`, `SCRIPTER_HIGHLIGHTS=0`. 챕터만 이전 방식으로 하려면 `--classic-chapters` 또는 `SCRIPTER_CONTENT_CHAPTERS=0`. 어느 쪽이 실패해도 영상은 계속 만듭니다. 장표가 실패하면 자막으로 만듭니다. 워커 로그에는 `장표: N장`이 남습니다. 긴 쉼·추임새·웃음은 기본으로 뺍니다. 빼지 않으려면 `.env`에 `SCRIPTER_TIGHTEN=0`을 넣거나 `--no-tighten`을 붙입니다. 기준은 위 "쉼·추임새·웃음 자르기"와 같고, 워커 로그에는 `타이트닝: N곳, T초 제거` 한 줄만 남습니다. `DENSITY_REPORT=1`(또는 `--density`)이면 교정된 전사로 내용 밀도 리포트를 만들고, 비공개 업로드가 끝난 뒤 `DENSITY_REPORT_TO`로 그 리포트와 영상 주소를 메일로 보냅니다. 리포트의 자를 시각은 타이트닝이 적용된 최종 영상 기준입니다. 리포트나 메일이 실패해도 업로드와 완료 보고는 계속됩니다. 카테고리와 태그는 그때의 제목·설명·교정된 전사문으로 채웁니다. 끝난 뒤 영상 id, 주소, 교정된 전사문(`.txt`)을 큐에 보고합니다. 오래 걸리는 렌더 중에는 약 2분마다 진행을 보내 임대를 갱신합니다. Apple Silicon에서는 평소와 같이 mlx `large-v3`를 씁니다.
 
 대기 중에는 잠자기 방지(caffeinate)를 켜지 않습니다. 작업을 처리하는 동안에만 `caffeinate -i`로 유휴 잠자기를 막습니다. 뚜껑을 닫으면 맥은 그래도 잠듭니다. 잠든 동안에는 큐를 보지 않고, 작업 중이었다면 임대가 끝나 작업이 큐로 돌아갑니다. 깨어난 뒤 같은 작업을 다시 받으면, 이미 올린 영상은 다시 올리지 않고 완료 보고만 재시도합니다. 이 기록은 이 맥의 `files/worker/<작업 id>/state.json`과 `video.youtube-upload.json`에 있습니다. 완료되기 전에 지우면 같은 영상이 한 번 더 올라갈 수 있습니다.
 
@@ -474,7 +484,7 @@ launchctl kickstart -k "gui/$(id -u)/com.scripter.worker"
 - **밀도 리포트 메일이 안 감**: `DENSITY_REPORT`와 `DENSITY_REPORT_TO`를 확인하세요. 로그에 Gmail 권한이 없다고 하면 Gmail API를 켜고 `--youtube-auth`를 다시 실행합니다. 리포트 파일은 작업 폴더의 `video.density.md`에 남아 있습니다. 권한을 고친 뒤 `uv run scripter.py -o files/worker/<작업 id>/video.mp4 --density-send`로 보낼 수 있습니다.
 - **업로드 HTTP 403, `accessNotConfigured`**: YouTube Data API v3가 그 프로젝트에서 꺼져 있습니다.
 - **업로드 HTTP 403, 할당량 또는 공개 영상**: 비공개가 아니거나 하루 할당량을 넘겼습니다. 워커는 비공개만 올립니다.
-- **썸네일 HTTP 403**: 채널 전화 인증이 없을 때 흔합니다. 영상은 비공개로 올라가 있고 작업은 완료로 보고됩니다. 스튜디오에서 썸네일을 나중에 넣을 수 있습니다.
+- **썸네일 HTTP 403**: 채널 전화 인증이 없을 때 흔합니다. 영상은 비공개로 올라가 있고 작업은 완료로 보고됩니다. 스튜디오에서 썸네일을 나중에 넣을 수 있습니다. 인증 뒤에는 `uv run scripter.py -o files/worker/<작업 id>/video.mp4 --thumbnail --set-uploaded-thumbnail`로 그 영상의 썸네일만 다시 올릴 수 있습니다. 영상 파일은 다시 만들지 않습니다.
 - **임대가 끝났습니다**: 잠자기, 뚜껑을 닫음, 또는 진행 보고가 한 시간 넘게 실패한 경우입니다. 작업은 다시 큐에 들어갑니다. 같은 작업 id로 다시 오면 받아 둔 음성과, 끝나 있던 영상 생성, 이미 올린 영상 id를 재사용합니다.
 - **완료 보고만 실패**: 영상 id는 `state.json`에 있습니다. 워커는 업로드를 반복하지 않고 완료 보고만 다시 합니다. 같은 오류가 여덟 번 쌓이면 `complete_blocked`로 멈추고 로그에 영상 주소를 남깁니다.
 - **수식이 글자로 남음**: `brew install node` 후 저장소에서 `npm install`.

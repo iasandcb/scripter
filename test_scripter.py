@@ -4,6 +4,7 @@ import argparse
 import base64
 import io
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -12,7 +13,8 @@ from scripter import (
     generate_youtube, main, fetch_spoken_math, edit_stream, timed_text, chapter_lines,
     load_glossary, glossary_prompt, word_change_ratio, transcript_chunks, correction_diff,
     correct_transcript, commit_correction, apply_spoken_math_markers, transcribe, transcribe_mlx,
-    CORRECT_INSTRUCTIONS)
+    CORRECT_INSTRUCTIONS, compose_thumbnail_prompt, DEFAULT_THUMBNAIL_PERSON,
+    THUMBNAIL_PERSON_PREFIX)
 
 
 class DotenvTests(unittest.TestCase):
@@ -47,7 +49,18 @@ class YoutubeTests(unittest.TestCase):
             with patch('scripter.openai_request', side_effect=responses) as api:
                 generate_youtube('오늘은 AI 활용 경험을 이야기합니다.', output, 'text-model', 'image-model')
             self.assertEqual(api.call_args_list[0].args[1]['input'], '오늘은 AI 활용 경험을 이야기합니다.')
-            self.assertEqual(json.loads(output.with_suffix('.youtube.json').read_text()), metadata)
+            instructions = api.call_args_list[0].args[1]['instructions']
+            self.assertIn('짧고 큰 제목 문구', instructions)
+            self.assertIn('높은 대비', instructions)
+            self.assertIn(DEFAULT_THUMBNAIL_PERSON, instructions)
+            self.assertIn('선정적 표현은 넣지 마세요', instructions)
+            expected = dict(metadata)
+            expected['thumbnail_prompt'] = compose_thumbnail_prompt(
+                metadata['thumbnail_prompt'], DEFAULT_THUMBNAIL_PERSON)
+            self.assertEqual(json.loads(output.with_suffix('.youtube.json').read_text()), expected)
+            self.assertEqual(output.with_suffix('.thumbnail-prompt.txt').read_text(encoding='utf-8'),
+                             expected['thumbnail_prompt'])
+            self.assertEqual(api.call_args_list[1].args[1]['prompt'], expected['thumbnail_prompt'])
             self.assertIn(metadata['description'], output.with_suffix('.youtube.txt').read_text())
             with Image.open(output.with_suffix('.thumbnail.png')) as image:
                 self.assertEqual(image.size, (1280, 720))
@@ -97,15 +110,130 @@ class YoutubeTests(unittest.TestCase):
                  patch.dict('os.environ', {'OPENAI_API_KEY': 'test'}), \
                  patch('scripter.openai_request', return_value=response) as api, \
                  patch('scripter.render') as render, patch('scripter.transcribe') as transcribe:
+                os.environ.pop('SCRIPTER_THUMBNAIL_PERSON', None)
                 main()
+            expected = compose_thumbnail_prompt('고친 그림 지시', DEFAULT_THUMBNAIL_PERSON)
             self.assertEqual(api.call_count, 1)
-            self.assertEqual(api.call_args.args[1]['prompt'], '고친 그림 지시')
+            self.assertEqual(api.call_args.args[1]['prompt'], expected)
+            self.assertTrue(expected.startswith('고친 그림 지시\n' + THUMBNAIL_PERSON_PREFIX))
+            self.assertNotIn('예전 지시', expected)
             self.assertEqual(api.call_args.args[1]['model'], 'gpt-image-2.6-flare')
             render.assert_not_called()
             transcribe.assert_not_called()
-            self.assertEqual(json.loads(output.with_suffix('.youtube.json').read_text())['thumbnail_prompt'], '고친 그림 지시')
+            saved = json.loads(output.with_suffix('.youtube.json').read_text())
+            self.assertEqual(saved['thumbnail_prompt'], expected)
+            self.assertEqual(saved['title'], '제목')
             with Image.open(output.with_suffix('.thumbnail.png')) as image:
                 self.assertEqual(image.size, (1280, 720))
+
+    def test_compose_keeps_scene_and_replaces_the_person_line(self):
+        scene = '큰 제목: 시니어는 보험\n칠판 앞의 중년 남성'
+        once = compose_thumbnail_prompt(scene, DEFAULT_THUMBNAIL_PERSON)
+        self.assertEqual(compose_thumbnail_prompt(once, DEFAULT_THUMBNAIL_PERSON), once)
+        self.assertTrue(once.startswith(scene + '\n' + THUMBNAIL_PERSON_PREFIX))
+        self.assertIn('중년 남성', once)
+        self.assertEqual(once.count(THUMBNAIL_PERSON_PREFIX), 1)
+        swapped = compose_thumbnail_prompt(once, '다른 진행자')
+        self.assertNotIn('검은 생머리', swapped)
+        self.assertIn('다른 진행자', swapped)
+        self.assertIn('중년 남성', swapped)
+        self.assertEqual(compose_thumbnail_prompt(once, ''), scene)
+        self.assertEqual(compose_thumbnail_prompt('장면', ''), '장면')
+
+    def test_empty_thumbnail_person_leaves_the_model_scene(self):
+        metadata = {'title': '제목', 'description': '설명', 'thumbnail_prompt': '주제 장면과 큰 제목'}
+        response = {'status': 'completed', 'output': [{'type': 'message', 'content': [
+            {'type': 'output_text', 'text': json.dumps(metadata)}]}]}
+        from PIL import Image
+        buffer = io.BytesIO()
+        Image.new('RGB', (32, 32), 'white').save(buffer, format='PNG')
+        image = {'data': [{'b64_json': base64.b64encode(buffer.getvalue()).decode()}]}
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'video.mp4'
+            with patch('scripter.openai_request', side_effect=[response, image]) as api:
+                generate_youtube('전사문', output, 'text-model', 'image-model', thumbnail_person='')
+            self.assertNotIn(DEFAULT_THUMBNAIL_PERSON, api.call_args_list[0].args[1]['instructions'])
+            self.assertIn('짧고 큰 제목 문구', api.call_args_list[0].args[1]['instructions'])
+            self.assertEqual(json.loads(output.with_suffix('.youtube.json').read_text())['thumbnail_prompt'],
+                             '주제 장면과 큰 제목')
+            self.assertEqual(api.call_args_list[1].args[1]['prompt'], '주제 장면과 큰 제목')
+
+    def test_set_uploaded_thumbnail_from_worker_folder(self):
+        from PIL import Image
+        buffer = io.BytesIO()
+        Image.new('RGB', (1536, 1024), 'green').save(buffer, format='PNG')
+        response = {'data': [{'b64_json': base64.b64encode(buffer.getvalue()).decode()}]}
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            output = folder / 'video.mp4'
+            output.with_suffix('.youtube.json').write_text(json.dumps({
+                'title': '제목', 'description': '설명',
+                'thumbnail_prompt': '코딩 문해력\n큰 제목: 시니어는 보험',
+            }, ensure_ascii=False), encoding='utf-8')
+            output.with_suffix('.txt').write_text('시니어 개발자는 보험이다.\n', encoding='utf-8')
+            output.with_suffix('.words.json').write_text('[]', encoding='utf-8')
+            marker = {'youtube_video_id': 'vid123', 'thumbnail': True, 'bytes': 9, 'privacy': 'private'}
+            output.with_suffix('.youtube-upload.json').write_text(json.dumps(marker), encoding='utf-8')
+            seen = {}
+
+            def fake_set(path, client_secret=None, token_file=None, interactive=None):
+                seen['path'] = Path(path)
+                seen['interactive'] = interactive
+                return {'youtube_video_id': 'vid123',
+                        'youtube_url': 'https://www.youtube.com/watch?v=vid123', 'thumbnail': True}
+
+            with patch.dict(os.environ, {'OPENAI_API_KEY': 'test'}), \
+                 patch('scripter.openai_request', return_value=response) as api, \
+                 patch('scripter.youtube_upload.set_existing_thumbnail', side_effect=fake_set), \
+                 patch('scripter.youtube_upload.upload_rendered', side_effect=AssertionError('reupload')), \
+                 patch('scripter.render', side_effect=AssertionError('render')), \
+                 patch('scripter.probe', side_effect=AssertionError('probe')):
+                os.environ.pop('SCRIPTER_THUMBNAIL_PERSON', None)
+                main(['-o', str(output), '--thumbnail', '--set-uploaded-thumbnail'])
+            self.assertFalse(output.exists())
+            self.assertEqual(seen['path'], output)
+            self.assertTrue(seen['interactive'])
+            prompt = api.call_args.args[1]['prompt']
+            self.assertTrue(prompt.startswith('코딩 문해력\n큰 제목: 시니어는 보험\n' + THUMBNAIL_PERSON_PREFIX))
+            self.assertIn(DEFAULT_THUMBNAIL_PERSON, prompt)
+            saved = json.loads(output.with_suffix('.youtube.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved['title'], '제목')
+            self.assertEqual(saved['description'], '설명')
+            self.assertEqual(saved['thumbnail_prompt'], prompt)
+            self.assertTrue(output.with_suffix('.thumbnail.png').is_file())
+            self.assertEqual(json.loads(output.with_suffix('.youtube-upload.json').read_text(encoding='utf-8')), marker)
+
+            with patch.dict(os.environ, {'OPENAI_API_KEY': 'test'}), \
+                 patch('scripter.openai_request', return_value=response), \
+                 patch('scripter.youtube_upload.set_existing_thumbnail', side_effect=fake_set) as setter, \
+                 patch('scripter.render', side_effect=AssertionError('render')):
+                main(['-o', str(folder), '--thumbnail', '--set-uploaded-thumbnail',
+                      '--thumbnail-person', '다른 진행자'])
+            self.assertEqual(setter.call_args.args[0], output)
+            person_prompt = output.with_suffix('.thumbnail-prompt.txt').read_text(encoding='utf-8')
+            self.assertIn('코딩 문해력', person_prompt)
+            self.assertIn('다른 진행자', person_prompt)
+            self.assertNotIn('검은 생머리', person_prompt)
+
+    def test_set_uploaded_thumbnail_requires_a_stored_video_id(self):
+        from PIL import Image
+        buffer = io.BytesIO()
+        Image.new('RGB', (64, 64), 'green').save(buffer, format='PNG')
+        response = {'data': [{'b64_json': base64.b64encode(buffer.getvalue()).decode()}]}
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'video.mp4'
+            output.with_suffix('.youtube.json').write_text(json.dumps({
+                'title': '제목', 'description': '설명', 'thumbnail_prompt': '장면',
+            }), encoding='utf-8')
+            with patch.dict(os.environ, {'OPENAI_API_KEY': 'test', 'SCRIPTER_THUMBNAIL_PERSON': ''}), \
+                 patch('scripter.openai_request', return_value=response), \
+                 patch('scripter.youtube_upload.upload_rendered', side_effect=AssertionError('reupload')), \
+                 patch('scripter.render', side_effect=AssertionError('render')):
+                with self.assertRaises(RuntimeError) as raised:
+                    main(['-o', str(output), '--thumbnail', '--set-uploaded-thumbnail'])
+            self.assertIn('youtube-upload.json', str(raised.exception))
+            self.assertFalse(output.exists())
+            self.assertTrue(output.with_suffix('.thumbnail.png').is_file())
 
     def test_cli_uses_selected_transcript_and_files_output(self):
         words = [{'text': '제외', 'start': 0, 'end': 1},
@@ -694,6 +822,8 @@ class CorrectionCliTests(unittest.TestCase):
             self.assertEqual(used.call_args.kwargs['prompt'], '마크벡터')
 
     def test_flag_errors(self):
+        with patch('sys.stderr'), self.assertRaises(SystemExit):
+            main(['--set-uploaded-thumbnail'])
         with tempfile.TemporaryDirectory() as folder:
             audio = str(Path(folder) / 'audio.m4a')
             for argv in (['--correct', '--thumbnail'], ['--correct-force'],

@@ -361,6 +361,15 @@ def save_state(path, state):
     atomic_write(path, json.dumps(state, ensure_ascii=False, indent=2) + '\n')
 
 
+def _resolved_thumbnail_person(options):
+    """The person string the child CLI should lock. Empty means no constraint."""
+    person = getattr(options, 'thumbnail_person', None)
+    if person is None:
+        from scripter import DEFAULT_THUMBNAIL_PERSON
+        person = DEFAULT_THUMBNAIL_PERSON
+    return ' '.join(str(person).split())
+
+
 def pipeline_command(audio, output, options):
     """The existing CLI: glossary (default file), --correct, render, --youtube."""
     command = [
@@ -370,6 +379,7 @@ def pipeline_command(audio, output, options):
         '--engine', options.engine, '--language', options.language,
         '--youtube-model', options.youtube_model,
         '--youtube-image-model', options.youtube_image_model,
+        '--thumbnail-person', _resolved_thumbnail_person(options),
         '--correct-model', options.correct_model,
         '--correct-threshold', str(options.correct_threshold),
         '--width', str(options.width), '--height', str(options.height),
@@ -963,7 +973,8 @@ def validate_worker_args(args, parser):
     for flag, active in (
         ('--upload', args.upload), ('--youtube-auth', args.youtube_auth),
         ('--no-video', args.no_video), ('--resume', args.resume),
-        ('--thumbnail', args.thumbnail), ('--chapters', args.chapters),
+        ('--thumbnail', args.thumbnail), ('--set-uploaded-thumbnail', args.set_uploaded_thumbnail),
+        ('--chapters', args.chapters),
         ('--density-only', args.density_only), ('--density-send', args.density_send),
         ('--captions-send', args.captions_send),
         ('--transcript', args.transcript is not None),
