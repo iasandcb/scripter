@@ -19,7 +19,8 @@ from youtube_classify import (
 )
 from youtube_upload import (
     Credentials, YouTubeClient, authorization_url, description_with_chapters,
-    load_client, parse_callback, pkce_pair, video_body, wait_for_callback, _Callback,
+    load_client, parse_callback, pkce_pair, set_existing_thumbnail, video_body,
+    wait_for_callback, _Callback,
 )
 
 
@@ -625,6 +626,77 @@ class ClassificationUploadTests(unittest.TestCase):
             self.assertNotIn('categoryId', result)
             self.assertEqual(video.with_suffix('.youtube-upload.json').read_text(encoding='utf-8'), before)
             self.assertEqual(video.with_suffix('.youtube.json').read_text(encoding='utf-8'), original)
+
+
+class ExistingThumbnailTests(unittest.TestCase):
+    def test_set_replaces_thumbnail_without_uploading_the_video(self):
+        calls = []
+
+        def transport(method, url, data=None, headers=None, timeout=60):
+            calls.append((method, url, data))
+            self.assertIn('thumbnails/set', url)
+            self.assertIn('videoId=vid123', url)
+            self.assertEqual(data, b'\x89PNG-thumb')
+            return 200, {}, b'{"items":[]}'
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            video = folder / 'video.mp4'
+            video.with_suffix('.thumbnail.png').write_bytes(b'\x89PNG-thumb')
+            marker = {
+                'youtube_video_id': 'vid123', 'thumbnail': True, 'bytes': 4,
+                'privacy': 'private', 'youtube_url': 'https://www.youtube.com/watch?v=vid123',
+            }
+            video.with_suffix('.youtube-upload.json').write_text(
+                json.dumps(marker, ensure_ascii=False), encoding='utf-8')
+            credentials_ready = Credentials(
+                client_json(folder), token_json(folder, time.time() + 600), transport=transport)
+            self.assertTrue(credentials_ready.ready())
+            result = set_existing_thumbnail(
+                video, client_secret=client_json(folder), token_file=token_json(folder, time.time() + 600),
+                interactive=False, transport=transport)
+            self.assertEqual(result['youtube_video_id'], 'vid123')
+            self.assertEqual(result['thumbnail'], True)
+            self.assertFalse(video.exists())
+            saved = json.loads(video.with_suffix('.youtube-upload.json').read_text(encoding='utf-8'))
+            self.assertTrue(saved['thumbnail'])
+            self.assertEqual(saved['bytes'], 4)
+            self.assertEqual(saved['privacy'], 'private')
+            self.assertEqual([call[0] for call in calls], ['POST'])
+            self.assertFalse(any('videos.insert' in url or 'uploadType=resumable' in url for _method, url, _data in calls))
+
+    def test_failed_set_leaves_the_marker_and_does_not_upload(self):
+        def transport(method, url, data=None, headers=None, timeout=60):
+            self.assertIn('thumbnails/set', url)
+            return 403, {}, b'{"error":{"message":"custom thumbnail permission"}}'
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            video = folder / 'video.mp4'
+            video.with_suffix('.thumbnail.png').write_bytes(b'\x89PNG')
+            marker = {'youtube_video_id': 'vid123', 'thumbnail': True, 'bytes': 4}
+            raw = json.dumps(marker)
+            video.with_suffix('.youtube-upload.json').write_text(raw, encoding='utf-8')
+            with self.assertRaises(RuntimeError) as raised:
+                set_existing_thumbnail(
+                    video, client_secret=client_json(folder),
+                    token_file=token_json(folder, time.time() + 600),
+                    interactive=False, transport=transport)
+            self.assertIn('다시 올리지 않았습니다', str(raised.exception))
+            self.assertEqual(video.with_suffix('.youtube-upload.json').read_text(encoding='utf-8'), raw)
+            self.assertFalse(video.exists())
+
+    def test_missing_video_id_does_not_call_youtube(self):
+        def transport(*args, **kwargs):
+            raise AssertionError('network')
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            video = folder / 'video.mp4'
+            video.with_suffix('.thumbnail.png').write_bytes(b'\x89PNG')
+            with self.assertRaises(RuntimeError) as raised:
+                set_existing_thumbnail(video, interactive=False, transport=transport)
+            self.assertIn('youtube-upload.json', str(raised.exception))
 
 
 if __name__ == '__main__':

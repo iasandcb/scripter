@@ -8,6 +8,7 @@ categoryId and tags are filled from the title, description, and corrected
 transcript. A value passed in, stored in `.youtube.json`, or set with
 YOUTUBE_CATEGORY_ID / YOUTUBE_TAGS overrides that per field. A video id
 already on disk is not uploaded again and its snippet is not changed.
+set_existing_thumbnail only calls thumbnails.set for that stored video id.
 
 The OAuth consent also asks for gmail.send, used only to mail the
 content-density report. A token saved before that scope was added will not
@@ -634,6 +635,41 @@ def _video_resource(raw):
 
 def watch_url(video_id):
     return 'https://www.youtube.com/watch?v=' + urllib.parse.quote(str(video_id), safe='')
+
+
+def set_existing_thumbnail(output, client_secret=None, token_file=None, interactive=None, transport=request):
+    """thumbnails.set for the video id already stored beside `output`.
+
+    Does not insert or update the video. The .mp4 is not required. A failed
+    set leaves the marker unchanged and the previous thumbnail on YouTube.
+    """
+    output = Path(output)
+    image = output.with_suffix('.thumbnail.png')
+    if not image.is_file() or image.stat().st_size <= 0:
+        raise RuntimeError(f'썸네일 이미지가 없습니다: {image}')
+    marker = marker_path(output)
+    saved = _load_marker(marker)
+    video_id = str(saved.get('youtube_video_id') or '').strip()
+    if not video_id:
+        raise RuntimeError(f'유튜브 영상 id가 없습니다: {marker}')
+    secret = resolve_client_secret(client_secret)
+    token = resolve_token_file(token_file)
+    if interactive is None:
+        interactive = os.isatty(0)
+    credentials = Credentials(secret, token, transport=transport)
+    if not credentials.ready():
+        if not interactive:
+            raise RuntimeError('유튜브 갱신 토큰이 없습니다. 터미널에서 uv run scripter.py --youtube-auth 를 실행하세요.')
+        authorize_interactive(secret, token, transport=transport)
+    client = YouTubeClient(credentials, transport=transport)
+    if not client._thumbnail(video_id, image):
+        raise RuntimeError('썸네일을 올리지 못했습니다. 영상은 다시 올리지 않았습니다.')
+    saved = dict(saved)
+    saved['youtube_video_id'] = video_id
+    saved['youtube_url'] = saved.get('youtube_url') or watch_url(video_id)
+    saved['thumbnail'] = True
+    _save_marker(marker, saved)
+    return {'youtube_video_id': video_id, 'youtube_url': saved['youtube_url'], 'thumbnail': True}
 
 
 def upload_rendered(output, privacy='private', client_secret=None, token_file=None,
