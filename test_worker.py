@@ -170,7 +170,10 @@ class PipelineCommandTests(unittest.TestCase):
         cleared = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
         self.assertEqual(cleared[cleared.index('--thumbnail-person') + 1], '')
         options.thumbnail_person = None
-        self.assertIn('--engine', command)
+        self.assertEqual(command[command.index('--engine') + 1], 'auto')
+        options.engine = 'cohere'
+        opted = pipeline_command(Path('in.m4a'), Path('out.mp4'), options)
+        self.assertEqual(opted[opted.index('--engine') + 1], 'cohere')
         self.assertIn('--tighten', command)
         self.assertNotIn('--no-tighten', command)
         self.assertNotIn('--glossary', command)
@@ -471,11 +474,23 @@ class CliTests(unittest.TestCase):
         with patch('worker.serve') as serve, \
              patch.dict(os.environ, {'WORKER_TOKEN': 'token', 'OPENAI_API_KEY': 'key'}):
             os.environ.pop('SCRIPTER_THUMBNAIL_PERSON', None)
+            os.environ.pop('SCRIPTER_ENGINE', None)
             main(['--worker', '--once'])
         serve.assert_called_once()
         self.assertTrue(serve.call_args.args[0].once)
         self.assertTrue(serve.call_args.args[0].tighten)
+        self.assertEqual(serve.call_args.args[0].engine, 'auto')
         self.assertEqual(serve.call_args.args[0].thumbnail_person, DEFAULT_THUMBNAIL_PERSON)
+        with patch('worker.serve') as serve, \
+             patch.dict(os.environ, {'WORKER_TOKEN': 'token', 'OPENAI_API_KEY': 'key',
+                                     'SCRIPTER_ENGINE': 'cohere'}):
+            main(['--worker', '--once'])
+        self.assertEqual(serve.call_args.args[0].engine, 'cohere')
+        with patch('worker.serve') as serve, \
+             patch.dict(os.environ, {'WORKER_TOKEN': 'token', 'OPENAI_API_KEY': 'key',
+                                     'SCRIPTER_ENGINE': 'cohere'}):
+            main(['--worker', '--once', '--engine', 'mlx'])
+        self.assertEqual(serve.call_args.args[0].engine, 'mlx')
         with patch('worker.serve') as serve, \
              patch.dict(os.environ, {'WORKER_TOKEN': 'token', 'OPENAI_API_KEY': 'key',
                                      'SCRIPTER_THUMBNAIL_PERSON': '환경 진행자'}):
