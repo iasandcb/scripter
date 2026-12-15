@@ -14,5 +14,13 @@ dependencies = [
     "modal>=1.6.2",
 ]
 
+# Cohere Transcribe 2 is in mlx-audio (GitHub, not a PyPI release yet) and
+# runs on Apple Silicon only. `uv sync` skips this extra. Install it with
+# `uv sync --locked --extra cohere`.
+[project.optional-dependencies]
+cohere = [
+    "mlx-audio @ git+https://github.com/Blaizzy/mlx-audio.git@a6fd88e302b25cbb65bba75fa95b62f9fe431e56 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+]
+
 [tool.uv]
 package = false

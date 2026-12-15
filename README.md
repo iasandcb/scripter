@@ -20,12 +20,28 @@ uv run scripter.py
 
 - Apple Silicon Mac에서는 [mlx-whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper)로 GPU에서 `large-v3` 모델을 씁니다(약 3GB, 처음 한 번 다운로드). 약 44분 음성이 5분 안팎에 인식됩니다.
 - 그 밖의 컴퓨터에서는 [faster-whisper](https://github.com/SYSTRAN/faster-whisper)로 CPU에서 `small` 모델을 씁니다.
-- `--engine mlx` 또는 `--engine faster-whisper`로 엔진을, `--model`로 모델(`tiny`, `small`, `medium`, `large-v3`, `large-v3-turbo` 등)을 고를 수 있습니다. 실행 시 `음성 인식: mlx large-v3`처럼 쓰는 엔진과 모델을 출력합니다.
+- `--engine mlx`, `--engine faster-whisper`, `--engine cohere`로 엔진을, `--model`로 모델을 고를 수 있습니다. Whisper 모델은 `tiny`, `small`, `medium`, `large-v3`, `large-v3-turbo` 등입니다. 실행 시 `음성 인식: mlx large-v3`처럼 쓰는 엔진과 모델을 출력합니다. 플래그를 생략하면 환경 변수 `SCRIPTER_ENGINE`을 보고, 그것도 없으면 `auto`입니다. `auto`는 가능하면 mlx, 아니면 faster-whisper입니다. 플래그가 환경 변수보다 우선합니다.
 - `--engine modal`은 [Modal](https://modal.com)의 L4 GPU에서 faster-whisper `large-v3`(VAD, `beam_size=5`)를 돌립니다. 처음 한 번 `uv run modal setup`으로 로그인하세요. 첫 실행에는 이미지 빌드와 모델 다운로드로 몇 분 더 걸리고, 모델은 Modal 볼륨 `scripter-whisper-models`에 저장됩니다. 음성이 16kHz 모노 FLAC으로 Modal 서버에 전송되며, 사용한 만큼 Modal 요금이 부과됩니다. 55분 녹음 기준으로 약 7분이 걸려 mlx와 속도가 비슷했고, 정확도는 mlx와 비슷하거나 낮을 수 있습니다(웃음 구간에서 `ㅎ`이 반복되거나 글자가 깨지는 경우가 있었습니다). Apple Silicon이 없는 환경에서 쓰는 선택지로 보세요.
 - 같은 large-v3라도 faster-whisper(CPU)가 조금 더 정확하지만 녹음 길이의 1.5배 이상 걸립니다(`--engine faster-whisper --model large-v3`). `large-v3-turbo`는 빠르지만 문장부호가 없어 문장마다 줄넘김이 되지 않고, 끝에 없는 말을 지어내는 경우가 있어 권하지 않습니다.
 - mlx 엔진은 VAD(무음 걸러내기)가 없어서, 쉬는 구간에서 없는 말을 지어내지 않도록 이전 문장에 기대지 않고(`condition_on_previous_text=False`) 긴 무음 속 단어를 건너뛰게(`hallucination_silence_threshold`) 설정했습니다.
+- `--engine cohere`는 Apple Silicon에서 [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)(2026-12-07, Apache 2.0)를 [mlx-audio](https://github.com/Blaizzy/mlx-audio)로 돌립니다. 체크포인트는 [mlx-community/cohere-transcribe-2.0-bf16](https://huggingface.co/mlx-community/cohere-transcribe-2.0-bf16)이고 약 4.34GB(bfloat16)이며 처음 한 번 `.models/`에 받습니다. 모델 카드의 M4 Pro 측정은 단어 시각을 켰을 때 약 46배속, 메모리 약 4.5GB입니다. 35초보다 긴 음성은 조용한 지점에서 나누고, 단어 시각은 녹음 처음을 0으로 이어 붙입니다. 1시간 파일도 같은 시계입니다. 언어는 기본 `ko`입니다. 이 모델은 프롬프트·용어집 편향이 없어서 용어집을 인식에 넘기지 않습니다. `--correct`는 용어집을 그대로 씁니다. 전사는 말한 그대로(verbatim)라서 추임새와 반복이 남고, 쉼·웃음 자르기가 그 말을 볼 수 있습니다. 같은 Mac에서 이미 mlx-whisper를 쓰고, bf16 체크포인트가 단어 시각을 양자화 없이 내므로 [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)의 GGUF 대신 mlx-audio를 씁니다. mlx-audio의 이 모델은 아직 PyPI에 없어서 GitHub 커밋에서 설치합니다. `uv sync --locked`만으로는 깔리지 않고, Apple Silicon에서 `uv sync --locked --extra cohere`로 설치합니다. 그 밖의 컴퓨터에서는 이 추가 묶음이 설치되지 않아 기존 `uv sync --locked`가 그대로입니다. 워커의 기본 엔진은 바꾸지 않았습니다. 워커가 쓰게 하려면 `.env`에 `SCRIPTER_ENGINE=cohere`를 넣습니다.
 
-음성 인식과 렌더링 단계마다 `렌더링: 30.0 / 120.0초 (25.0%)`처럼 처리한 음성/영상 길이와 진행률을 출력합니다. 구간 지정 시 선택한 구간 길이를 기준으로 계산합니다. faster-whisper의 인식은 인식된 구간마다(mlx는 진행 막대로), 렌더링은 영상 10초마다 출력하며 각 단계가 끝나면 100%를 표시합니다. 이 진행률은 처리 분량 기준이며, 실제 소요 시간의 비율은 아닙니다.
+```sh
+uv sync --locked --extra cohere
+uv run scripter.py -i files/recording.m4a --no-video --engine cohere
+# 또는 .env / 셸의 SCRIPTER_ENGINE=cohere. --engine을 주면 그 값이 우선합니다.
+```
+
+같은 녹음의 교정 전 전사를 mlx와 나란히 보려면 다음입니다. `--correct`는 하지 않습니다. mlx만 용어집 힌트를 받고 cohere는 받지 않습니다. 걸린 시간은 `timing.json`에 남습니다. Apple Silicon에서 mlx-whisper와 `--extra cohere`가 있을 때 동작합니다.
+
+```sh
+uv run python compare_engines.py -i files/recording.m4a -o files/ab
+# files/ab/mlx.txt  files/ab/mlx.words.json
+# files/ab/cohere.txt  files/ab/cohere.words.json
+# files/ab/timing.json
+```
+
+음성 인식과 렌더링 단계마다 `렌더링: 30.0 / 120.0초 (25.0%)`처럼 처리한 음성/영상 길이와 진행률을 출력합니다. 구간 지정 시 선택한 구간 길이를 기준으로 계산합니다. faster-whisper와 cohere의 인식은 인식된 구간마다(mlx는 진행 막대로), 렌더링은 영상 10초마다 출력하며 각 단계가 끝나면 100%를 표시합니다. 이 진행률은 처리 분량 기준이며, 실제 소요 시간의 비율은 아닙니다.
 
 ### 용어집
 
@@ -41,6 +57,7 @@ AsciiMath
 
 - mlx는 이 목록을 `initial_prompt`로 넘깁니다. `condition_on_previous_text=False`와 `hallucination_silence_threshold`는 그대로입니다. 그 설정에서 힌트는 첫 약 30초 창에만 들어가고, 다음 창에는 앞의 인식 결과도 힌트도 넘어가지 않습니다. 그래서 힌트가 쉬는 구간마다 반복되는 고리는 생기지 않습니다. 힌트를 뒤 창까지 옮기려면 이전 문장에 기대야 하고, 그 설정이 무음 구간 환각이 이어지는 원인입니다.
 - faster-whisper와 `--engine modal`은 같은 목록을 `hotwords`로 넘깁니다. 매 인식 창 앞에 붙으며, VAD와 `beam_size=5`는 그대로입니다. `initial_prompt`는 첫 창 이후로 밀려나므로 쓰지 않습니다.
+- `--engine cohere`에는 이 목록을 넘기지 않습니다. Cohere Transcribe 2는 자유 프롬프트와 용어집을 받지 않습니다. `--correct`에는 약 4000자까지 그대로 넘깁니다.
 - 음성 인식 힌트는 약 200자에서 용어 단위로 자르고, 넘치면 앞부분만 넣습니다. `--correct`에는 약 4000자까지 넘깁니다.
 - 용어집은 짧게, 녹음에 실제로 나오는 말만 적으세요. 길거나 말과 무관하면 그 단어를 들은 것처럼 받아쓰는 경우가 있습니다.
 
@@ -450,7 +467,7 @@ yt-dlp가 없으면 `brew install yt-dlp`. `--via-ssh`를 쓸 때만 이쪽에 f
 
 mark-vector는 맥을 호출하지 않습니다. 이 맥이 `https://markvector.fly.dev`의 큐를 가져갑니다(다른 주소는 `WORKER_BASE_URL`). 인증은 `WORKER_TOKEN`입니다.
 
-워커는 작업을 하나 빌려(`lease`, 기본 1시간) 음성을 받고, 용어집과 `--correct`, 영상, `--youtube` 자료(제목·설명·챕터·썸네일)를 만든 뒤 비공개로 올립니다. 썸네일 인물은 `--thumbnail-person`으로 넘깁니다. 기본은 단정한 젊은 한국 여성 진행자이고, `.env`의 `SCRIPTER_THUMBNAIL_PERSON`으로 바꿉니다. 장표, 핵심 문장, 본론 기준 챕터는 기본으로 만듭니다. 장표를 끄고 화면에 자막을 구우려면 `--no-slides` 또는 `SCRIPTER_SLIDES=0`. 한국어 SRT를 유튜브에 올리지 않으려면 `--no-captions-upload` 또는 `SCRIPTER_CAPTIONS_UPLOAD=0`. 워커 로그에는 `자막 업로드: N개 큐`가 남습니다. 핵심 문장만 끄려면 `--no-highlights`, `SCRIPTER_HIGHLIGHTS=0`. 챕터만 이전 방식으로 하려면 `--classic-chapters` 또는 `SCRIPTER_CONTENT_CHAPTERS=0`. 어느 쪽이 실패해도 영상은 계속 만듭니다. 장표가 실패하면 자막으로 만듭니다. 워커 로그에는 `장표: N장`이 남습니다. 긴 쉼·추임새·웃음은 기본으로 뺍니다. 빼지 않으려면 `.env`에 `SCRIPTER_TIGHTEN=0`을 넣거나 `--no-tighten`을 붙입니다. 기준은 위 "쉼·추임새·웃음 자르기"와 같고, 워커 로그에는 `타이트닝: N곳, T초 제거` 한 줄만 남습니다. `DENSITY_REPORT=1`(또는 `--density`)이면 교정된 전사로 내용 밀도 리포트를 만들고, 비공개 업로드가 끝난 뒤 `DENSITY_REPORT_TO`로 그 리포트와 영상 주소를 메일로 보냅니다. 리포트의 자를 시각은 타이트닝이 적용된 최종 영상 기준입니다. 리포트나 메일이 실패해도 업로드와 완료 보고는 계속됩니다. 카테고리와 태그는 그때의 제목·설명·교정된 전사문으로 채웁니다. 끝난 뒤 영상 id, 주소, 교정된 전사문(`.txt`)을 큐에 보고합니다. 오래 걸리는 렌더 중에는 약 2분마다 진행을 보내 임대를 갱신합니다. Apple Silicon에서는 평소와 같이 mlx `large-v3`를 씁니다.
+워커는 작업을 하나 빌려(`lease`, 기본 1시간) 음성을 받고, 용어집과 `--correct`, 영상, `--youtube` 자료(제목·설명·챕터·썸네일)를 만든 뒤 비공개로 올립니다. 썸네일 인물은 `--thumbnail-person`으로 넘깁니다. 기본은 단정한 젊은 한국 여성 진행자이고, `.env`의 `SCRIPTER_THUMBNAIL_PERSON`으로 바꿉니다. 장표, 핵심 문장, 본론 기준 챕터는 기본으로 만듭니다. 장표를 끄고 화면에 자막을 구우려면 `--no-slides` 또는 `SCRIPTER_SLIDES=0`. 한국어 SRT를 유튜브에 올리지 않으려면 `--no-captions-upload` 또는 `SCRIPTER_CAPTIONS_UPLOAD=0`. 워커 로그에는 `자막 업로드: N개 큐`가 남습니다. 핵심 문장만 끄려면 `--no-highlights`, `SCRIPTER_HIGHLIGHTS=0`. 챕터만 이전 방식으로 하려면 `--classic-chapters` 또는 `SCRIPTER_CONTENT_CHAPTERS=0`. 어느 쪽이 실패해도 영상은 계속 만듭니다. 장표가 실패하면 자막으로 만듭니다. 워커 로그에는 `장표: N장`이 남습니다. 긴 쉼·추임새·웃음은 기본으로 뺍니다. 빼지 않으려면 `.env`에 `SCRIPTER_TIGHTEN=0`을 넣거나 `--no-tighten`을 붙입니다. 기준은 위 "쉼·추임새·웃음 자르기"와 같고, 워커 로그에는 `타이트닝: N곳, T초 제거` 한 줄만 남습니다. `DENSITY_REPORT=1`(또는 `--density`)이면 교정된 전사로 내용 밀도 리포트를 만들고, 비공개 업로드가 끝난 뒤 `DENSITY_REPORT_TO`로 그 리포트와 영상 주소를 메일로 보냅니다. 리포트의 자를 시각은 타이트닝이 적용된 최종 영상 기준입니다. 리포트나 메일이 실패해도 업로드와 완료 보고는 계속됩니다. 카테고리와 태그는 그때의 제목·설명·교정된 전사문으로 채웁니다. 끝난 뒤 영상 id, 주소, 교정된 전사문(`.txt`)을 큐에 보고합니다. 오래 걸리는 렌더 중에는 약 2분마다 진행을 보내 임대를 갱신합니다. Apple Silicon에서는 평소와 같이 mlx `large-v3`를 씁니다. `.env`의 `SCRIPTER_ENGINE=cohere`를 넣기 전에는 워커 기본 엔진이 바뀌지 않습니다.
 
 대기 중에는 잠자기 방지(caffeinate)를 켜지 않습니다. 작업을 처리하는 동안에만 `caffeinate -i`로 유휴 잠자기를 막습니다. 뚜껑을 닫으면 맥은 그래도 잠듭니다. 잠든 동안에는 큐를 보지 않고, 작업 중이었다면 임대가 끝나 작업이 큐로 돌아갑니다. 깨어난 뒤 같은 작업을 다시 받으면, 이미 올린 영상은 다시 올리지 않고 완료 보고만 재시도합니다. 이 기록은 이 맥의 `files/worker/<작업 id>/state.json`과 `video.youtube-upload.json`에 있습니다. 완료되기 전에 지우면 같은 영상이 한 번 더 올라갈 수 있습니다.
 

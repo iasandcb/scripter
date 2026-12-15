@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import NamedTuple
 from urllib.error import HTTPError, URLError
@@ -548,11 +549,45 @@ def progress(label, completed, total):
     return f'{label}: {completed:.1f} / {total:.1f}초 ({completed / total * 100:.1f}%)'
 
 
+# auto stays on Whisper. cohere is opt-in (flag or SCRIPTER_ENGINE).
+ENGINE_CHOICES = ('auto', 'mlx', 'faster-whisper', 'modal', 'cohere')
+# mlx-audio's Cohere window. Quiet cuts match cohere_asr_v2.generate so a
+# one-hour file stays one timeline instead of restarting each window at 0.
+COHERE_REPO = 'mlx-community/cohere-transcribe-2.0-bf16'
+COHERE_SAMPLE_RATE = 16000
+COHERE_WINDOW_SECONDS = 35
+COHERE_SEARCH_SECONDS = 5
+COHERE_QUIET_SECONDS = 0.1
+COHERE_TRANSCRIPT_MODE = 'verbatim'
+COHERE_LANGUAGES = frozenset({
+    'ar', 'de', 'el', 'en', 'es', 'fr', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'vi', 'zh', 'auto',
+})
+# Stick punctuation to the previous word. Whisper tokens already carry their
+# own leading space; Cohere's pieces often do not.
+_NO_LEADING_SPACE = set('.,!?;:)]}\'\"”’、。！？…%')
+
+
+def engine_default(environ=None):
+    """`--engine` when the flag is omitted. CLI still wins: this is only the default."""
+    environ = os.environ if environ is None else environ
+    chosen = (environ.get('SCRIPTER_ENGINE') or 'auto').strip() or 'auto'
+    return chosen
+
+
 def mlx_available():
     try:
         import mlx_whisper  # noqa: F401  (Apple Silicon only)
         return True
     except ImportError:
+        return False
+
+
+def cohere_available():
+    """mlx-audio is an Apple Silicon extra. Import failure means it is not installed."""
+    try:
+        import mlx_audio.stt  # noqa: F401
+        return True
+    except (ImportError, OSError):
         return False
 
 
@@ -627,6 +662,219 @@ def transcribe_modal(audio, model, language, cache, duration, prompt=None):
             words.extend(segment['words'])
     print(progress('인식 완료', duration, duration), flush=True)
     return words
+
+
+def cohere_repo(model):
+    """Hugging Face repo or a local folder. Whisper names are not checkpoints."""
+    if model is None or str(model).strip() == '':
+        return COHERE_REPO
+    model = str(model).strip()
+    if Path(model).is_dir() or '/' in model:
+        return model
+    raise RuntimeError(
+        f'--engine cohere의 --model은 Hugging Face 저장소나 로컬 폴더여야 합니다 '
+        f'(기본 {COHERE_REPO}). 받은 값: {model}')
+
+
+def _mean_square(samples, index, count):
+    piece = samples[index:index + count]
+    try:
+        import numpy as np
+        array = np.asarray(piece, dtype=np.float64)
+        if array.size:
+            return float(np.mean(array * array))
+    except (TypeError, ValueError):
+        pass
+    total, seen = 0.0, 0
+    for value in piece:
+        number = float(value)
+        total += number * number
+        seen += 1
+    return total / seen if seen else 0.0
+
+
+def quiet_cut(samples, end, sample_rate=COHERE_SAMPLE_RATE):
+    """Sample index where a 35s window should end: the quietest 0.1s in the last 5s.
+
+    Same search as mlx-audio's Cohere generate(), which keeps the cut off a word
+    when it can. The index is the start of that quiet hop, and the next window
+    begins there.
+    """
+    hop = max(1, int(round(COHERE_QUIET_SECONDS * sample_rate)))
+    search = int(COHERE_SEARCH_SECONDS * sample_rate)
+    start = max(0, end - search)
+    if end - hop <= start:
+        return end
+    best_at, best = start, None
+    index = start
+    while index < end - hop:
+        energy = _mean_square(samples, index, hop)
+        if best is None or energy < best:
+            best, best_at = energy, index
+        index += hop
+    return best_at
+
+
+def cohere_chunk_bounds(num_samples, samples=None, sample_rate=COHERE_SAMPLE_RATE):
+    """Contiguous [start, end) sample spans covering `num_samples`.
+
+    Windows are at most 35s. When `samples` is given, each cut except the last
+    moves to a quiet point, and the next span starts exactly there so word
+    times stay on one clock.
+    """
+    if num_samples <= 0:
+        return []
+    window = int(COHERE_WINDOW_SECONDS * sample_rate)
+    bounds, position = [], 0
+    while position < num_samples:
+        end = min(position + window, num_samples)
+        if samples is not None and end < num_samples:
+            cut = quiet_cut(samples, end, sample_rate)
+            if position < cut < end:
+                end = cut
+        if end <= position:
+            end = min(position + window, num_samples)
+        bounds.append((position, end))
+        position = end
+    return bounds
+
+
+def _item_get(item, key):
+    if isinstance(item, dict):
+        return item.get(key)
+    return getattr(item, key, None)
+
+
+def _with_leading_space(previous, text):
+    """Whisper tokens concatenate, spaces included. Cohere words often have none."""
+    if not text or not previous:
+        return text
+    if previous[-1].isspace() or text[0].isspace() or text[0] in _NO_LEADING_SPACE:
+        return text
+    return ' ' + text
+
+
+def words_from_cohere(result, offset=0.0, previous=''):
+    """Pipeline words (`text`, `start`, `end`) from one Cohere generate() result.
+
+    `offset` is the chunk's start on the recording, in seconds. Times already
+    on that clock (offset 0) stay put. A segment with no word times becomes
+    one word spanning the segment, so a failed alignment does not drop the line.
+    """
+    segments = _item_get(result, 'segments') or []
+    words, prior = [], previous
+    for segment in segments:
+        raw = list(_item_get(segment, 'words') or [])
+        if not raw:
+            text = _item_get(segment, 'text')
+            start, end = _item_get(segment, 'start'), _item_get(segment, 'end')
+            if text and start is not None and end is not None:
+                raw = [{'text': text, 'start': start, 'end': end}]
+        for item in raw:
+            text = _item_get(item, 'text')
+            if text is None:
+                text = _item_get(item, 'word')
+            text = '' if text is None else str(text)
+            if not text.strip():
+                continue
+            try:
+                start = float(item['start'] if isinstance(item, dict) else item.start) + offset
+                end = float(item['end'] if isinstance(item, dict) else item.end) + offset
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue
+            if not math.isfinite(start) or not math.isfinite(end):
+                continue
+            start, end = round(max(0.0, start), 3), round(max(0.0, end), 3)
+            if end < start:
+                start, end = end, start
+            if end <= start:
+                # 10ms is the model's own resolution. A zero-length word would be dropped.
+                end = round(start + 0.01, 3)
+            text = _with_leading_space(prior, text)
+            words.append({'text': text, 'start': start, 'end': end})
+            prior = text
+    return words
+
+
+def _load_cohere(model, cache):
+    from huggingface_hub import snapshot_download
+    from mlx_audio.stt import load
+    repo = cohere_repo(model)
+    local = Path(repo)
+    path = str(local) if local.is_dir() else snapshot_download(repo, cache_dir=str(cache))
+    return load(path)
+
+
+def _load_waveform(audio):
+    from mlx_audio.stt.utils import load_audio
+    return load_audio(str(audio), sr=COHERE_SAMPLE_RATE)
+
+
+def _generate_cohere(model, waveform, language):
+    return model.generate(
+        waveform, language=language, transcript_mode=COHERE_TRANSCRIPT_MODE,
+        word_timestamps=True, sample_rate=COHERE_SAMPLE_RATE, verbose=False)
+
+
+def _sample_count(waveform):
+    shape = getattr(waveform, 'shape', None)
+    if shape:
+        return int(shape[0])
+    return len(waveform)
+
+
+def _cohere_preview(result):
+    parts = []
+    for segment in _item_get(result, 'segments') or []:
+        text = _item_get(segment, 'text')
+        if text and str(text).strip():
+            parts.append(str(text).strip())
+    return ' '.join(parts)
+
+
+def transcribe_cohere(audio, model, language, cache, duration, prompt=None):
+    """Cohere Transcribe 2 through mlx-audio on Apple Silicon.
+
+    The model has no prompt or vocabulary bias, so `prompt` is ignored
+    (--correct still receives the glossary). Verbatim keeps fillers and
+    repetitions; tighten looks for those tokens when it cuts laughter and
+    hesitation. Audio longer than 35s is cut on quiet points here, one window
+    at a time, and each word time is shifted by that window's start. The
+    library would also split a whole file, but doing it outside is what prints
+    progress and keeps a one-hour recording on one clock even if a window fails.
+    """
+    del prompt
+    if language not in COHERE_LANGUAGES:
+        names = ', '.join(sorted(COHERE_LANGUAGES))
+        raise RuntimeError(f'--engine cohere가 받는 언어가 아닙니다: {language}. {names}')
+    recognizer = _load_cohere(model, cache)
+    waveform = _load_waveform(audio)
+    bounds = cohere_chunk_bounds(_sample_count(waveform), waveform, COHERE_SAMPLE_RATE)
+    words = []
+    print(progress('인식', 0, duration), flush=True)
+    for start, end in bounds:
+        result = _generate_cohere(recognizer, waveform[start:end], language)
+        offset = start / COHERE_SAMPLE_RATE
+        previous = words[-1]['text'] if words else ''
+        words.extend(words_from_cohere(result, offset, previous))
+        missed = _item_get(result, 'unaligned_words') or []
+        if missed:
+            print(f'시각을 맞추지 못한 단어 {len(missed)}개는 빼 둡니다.', flush=True)
+        done = end / COHERE_SAMPLE_RATE
+        print(f'{progress("인식", done, duration)} / {_cohere_preview(result)}', flush=True)
+    print(progress('인식 완료', duration, duration), flush=True)
+    return words
+
+
+def transcription_engine(engine):
+    """(callable, printed name, default model). auto never selects cohere."""
+    if engine == 'modal':
+        return transcribe_modal, 'modal', 'large-v3'
+    if engine == 'cohere':
+        return transcribe_cohere, 'cohere', COHERE_REPO
+    if engine == 'mlx' or (engine == 'auto' and mlx_available()):
+        return transcribe_mlx, 'mlx', 'large-v3'
+    return transcribe, 'faster-whisper', 'small'
 
 
 def node_math(request):
@@ -1912,10 +2160,15 @@ def main(argv=None):
                         help=f'내용 밀도 리포트 모델 (기본 {TEXT_MODEL})')
     parser.add_argument('--density-captions', type=Path, default=None,
                         help='--density-only에서 .words.json 대신 시각이 적힌 전사 텍스트를 사용')
-    parser.add_argument('--engine', choices=('auto', 'mlx', 'faster-whisper', 'modal'), default='auto',
-                        help='음성 인식 엔진: mlx(Apple Silicon GPU), faster-whisper(CPU), modal(Modal GPU의 faster-whisper). auto는 가능하면 mlx')
-    parser.add_argument('--model', help='tiny/base/small/medium/large-v3/large-v3-turbo '
-                        '(기본: mlx와 modal은 large-v3, faster-whisper는 small)')
+    chosen_engine = engine_default()
+    parser.add_argument('--engine', choices=ENGINE_CHOICES, default=chosen_engine,
+                        help='음성 인식 엔진: mlx(Apple Silicon GPU), faster-whisper(CPU), '
+                             'modal(Modal GPU의 faster-whisper), cohere(Apple Silicon의 Cohere Transcribe 2). '
+                             '생략하면 환경 변수 SCRIPTER_ENGINE, 없으면 auto(가능하면 mlx). '
+                             '플래그가 환경 변수보다 우선합니다. 워커 기본값은 auto')
+    parser.add_argument('--model', help='Whisper 이름(tiny/base/small/medium/large-v3/large-v3-turbo) '
+                        '또는, cohere일 때 Hugging Face 저장소. '
+                        f'(기본: mlx와 modal은 large-v3, faster-whisper는 small, cohere는 {COHERE_REPO})')
     parser.add_argument('--language', default='ko')
     parser.add_argument('--start', type=parse_time, default=0, help='시작 시각: 초 / MM:SS / HH:MM:SS (기본 0)')
     interval = parser.add_mutually_exclusive_group()
@@ -1945,6 +2198,9 @@ def main(argv=None):
                         help=f'수식 말 규칙을 받을 주소 (기본 {SPOKEN_MATH_URL}, 받은 규칙은 {SPOKEN_MATH_CACHE}에 저장). '
                         '빈 값이면 받지 않고 저장된 파일만 사용')
     args = parser.parse_args(argv)
+    if args.engine not in ENGINE_CHOICES:
+        parser.error(f'음성 인식 엔진이 잘못되었습니다: {args.engine}. '
+                     f'SCRIPTER_ENGINE는 {", ".join(ENGINE_CHOICES)} 중 하나여야 합니다.')
     highlights.apply_feature_args(args, os.environ)
     slides.apply_feature_args(args, os.environ)
     captions.apply_feature_args(args, os.environ)
@@ -2034,7 +2290,7 @@ def main(argv=None):
     prompt, truncated = glossary_prompt(terms)
     if terms and want_glossary:
         print(f'용어집: {glossary_path} ({len(terms)}개)', flush=True)
-        if truncated and args.transcript is None:
+        if truncated and args.transcript is None and args.engine != 'cohere':
             print('용어집이 길어 음성 인식 힌트에는 앞부분만 넣습니다.', flush=True)
         if args.correct and glossary_context(terms) != '\n'.join(terms):
             print('용어집이 길어 교정 요청에는 앞부분만 넣습니다.', flush=True)
@@ -2066,19 +2322,23 @@ def main(argv=None):
     if args.transcript:
         words = json.loads(args.transcript.read_text())
     else:
+        if args.engine == 'cohere' and not cohere_available():
+            parser.error('--engine cohere는 Apple Silicon Mac에서 mlx-audio가 필요합니다. '
+                         'uv sync --locked --extra cohere')
         source = args.audio
         if args.start > 0 or end < total:
             subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-ss', str(args.start), '-i', str(source), '-t', str(duration), '-ar', '16000', '-ac', '1', str(clipped)], check=True)
             source = clipped
-        if args.engine == 'modal':
-            engine, name = transcribe_modal, 'modal'
-        elif args.engine == 'mlx' or (args.engine == 'auto' and mlx_available()):
-            engine, name = transcribe_mlx, 'mlx'
-        else:
-            engine, name = transcribe, 'faster-whisper'
-        model = args.model or ('small' if engine is transcribe else 'large-v3')
+        engine, name, default_model = transcription_engine(args.engine)
+        try:
+            model = cohere_repo(args.model) if name == 'cohere' else (args.model or default_model)
+        except RuntimeError as error:
+            parser.error(str(error))
+        used_prompt = None if name == 'cohere' else prompt
+        if name == 'cohere' and prompt:
+            print('Cohere Transcribe 2는 용어집을 음성 인식에 넣지 않습니다. --correct에서만 씁니다.', flush=True)
         print(f'음성 인식: {name} {model}', flush=True)
-        words = engine(source, model, args.language, Path('.models'), duration, prompt=prompt)
+        words = engine(source, model, args.language, Path('.models'), duration, prompt=used_prompt)
         words = [dict(word, start=word['start'] + args.start, end=word['end'] + args.start) for word in words]
     words = [word for word in words if float(word['end']) > args.start and float(word['start']) < end]
     if not args.transcript or args.transcript.resolve() != transcript.resolve():

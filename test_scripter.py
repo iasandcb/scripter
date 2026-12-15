@@ -14,7 +14,7 @@ from scripter import (
     load_glossary, glossary_prompt, word_change_ratio, transcript_chunks, correction_diff,
     correct_transcript, commit_correction, apply_spoken_math_markers, transcribe, transcribe_mlx,
     CORRECT_INSTRUCTIONS, compose_thumbnail_prompt, DEFAULT_THUMBNAIL_PERSON,
-    THUMBNAIL_PERSON_PREFIX)
+    THUMBNAIL_PERSON_PREFIX, COHERE_REPO)
 
 
 class DotenvTests(unittest.TestCase):
@@ -313,6 +313,7 @@ class StageTests(unittest.TestCase):
         words = [{'text': '안녕하세요', 'start': 1, 'end': 2}]
         with tempfile.TemporaryDirectory() as folder:
             audio = str(Path(folder) / 'audio.m4a')
+            os.environ.pop('SCRIPTER_ENGINE', None)
             for argv, mlx, chosen in [([], True, 'mlx large-v3'),
                                       (['--model', 'large-v3-turbo'], True, 'mlx large-v3-turbo'),
                                       ([], False, 'faster-whisper small'),
@@ -322,6 +323,27 @@ class StageTests(unittest.TestCase):
                     self.run_main(['-i', audio, '-o', str(Path(folder) / 'video.mp4'), '--no-video', *argv], folder, mlx=mlx)
                 self.assertIn(f'음성 인식: {chosen}\n', printed.getvalue())
                 self.assertEqual(transcribe_mlx.called, chosen.startswith('mlx'))
+            with patch('scripter.cohere_available', return_value=True), \
+                 patch('scripter.transcribe_cohere', return_value=words) as transcribe_cohere, \
+                 patch('sys.stdout', new_callable=io.StringIO) as printed:
+                self.run_main(['-i', audio, '-o', str(Path(folder) / 'video.mp4'), '--no-video',
+                               '--engine', 'cohere'], folder, mlx=True)
+            self.assertIn(f'음성 인식: cohere {COHERE_REPO}\n', printed.getvalue())
+            self.assertIsNone(transcribe_cohere.call_args.kwargs['prompt'])
+            with patch.dict(os.environ, {'SCRIPTER_ENGINE': 'cohere'}), \
+                 patch('scripter.cohere_available', return_value=True), \
+                 patch('scripter.transcribe_cohere', return_value=words) as from_env, \
+                 patch('sys.stdout', new_callable=io.StringIO) as printed:
+                self.run_main(['-i', audio, '-o', str(Path(folder) / 'video.mp4'), '--no-video'], folder, mlx=True)
+            self.assertIn(f'음성 인식: cohere {COHERE_REPO}\n', printed.getvalue())
+            self.assertTrue(from_env.called)
+            with patch.dict(os.environ, {'SCRIPTER_ENGINE': 'cohere'}), \
+                 patch('scripter.transcribe_mlx', return_value=words) as transcribe_mlx, \
+                 patch('sys.stdout', new_callable=io.StringIO) as printed:
+                self.run_main(['-i', audio, '-o', str(Path(folder) / 'video.mp4'), '--no-video',
+                               '--engine', 'mlx'], folder, mlx=True)
+            self.assertIn('음성 인식: mlx large-v3\n', printed.getvalue())
+            self.assertTrue(transcribe_mlx.called)
 
     def test_resume_requires_transcript(self):
         with tempfile.TemporaryDirectory() as folder:
